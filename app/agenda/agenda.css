@@ -867,7 +867,7 @@ details[open] summary::before { content: "▼ "; }
 .tmpl-entrepreneur .rp-tr { margin-left: 3mm; }
 .tmpl-entrepreneur .rp-qr-items { padding-top: 3mm; }
 .tmpl-entrepreneur .rp-tr-table .tr-lbl { padding-left: 1.3mm; }
-.tmpl-entrepreneur .row-workshop { background: #c4dfc0; }
+.tmpl-entrepreneur .row-workshop > td { background: #c4dfc0; }
 .tmpl-entrepreneur .workshop-title { text-align: center; vertical-align: middle; }
 .tmpl-entrepreneur .workshop-intro { margin: 4mm 0 0; font-weight: normal; }
 .tmpl-entrepreneur .workshop-bio { white-space: normal; padding-top: 2mm; padding-bottom: 2mm; }
