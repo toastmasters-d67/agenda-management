@@ -6226,7 +6226,7 @@ _AGENDA_TEXT_FIELDS = {
     **{m["key"]: _catalog_desc(m) for m in _ROLE_CATALOG["meta"]},
     **{r["key"]: _catalog_desc(r) for r in _ROLE_CATALOG["roles"] if r.get("kind") != "variety"},
 }
-_SPEECH_KEYS = ("speaker", "title", "duration", "speechLang", "sessionType", "introduction", "speakerBio",
+_SPEECH_KEYS = ("speaker", "title", "duration", "speechLang", "sessionType", "sessionLabel", "introduction", "speakerBio",
                 "pathwayCode", "pathwayLevel", "pathwayProject")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -8163,6 +8163,7 @@ _SPEECH_SCHEMA = {
         "duration":       {"type": "string", "description": "時間，例如 5'-7'"},
         "speechLang":     {"type": "string", "enum": ["en", "zh"]},
         "sessionType": {"type": "string", "enum": ["speech", "workshop"]},
+        "sessionLabel": {"type": "string", "description": "工作坊單元名稱，例如調酒工作坊"},
         "introduction": {"type": "string", "description": "工作坊題目下方的引言"},
         "speakerBio": {"type": "string", "description": "講師現職與經歷，可換行及縮排"},
         "pathwayCode":    {"type": "string", "description": "學習路徑代碼，例如 PM、DL"},
