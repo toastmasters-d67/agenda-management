@@ -424,7 +424,7 @@ function renderSpeechForms() {
           <option value="workshop" ${sp.sessionType === 'workshop' ? 'selected' : ''}>工作坊</option>
         </select>
       </div>
-      <div class="form-row"><label>工作坊單元名稱</label><input value="${esc(sp.sessionLabel || '')}" placeholder="工作坊" oninput="window.__idxUpdateSpeech(${i},'sessionLabel',this.value)"></div>
+      <div class="form-row"><label>工作坊單元名稱</label><textarea rows="1" placeholder="工作坊" oninput="window.__idxUpdateSpeech(${i},'sessionLabel',this.value)">${esc(sp.sessionLabel || '')}</textarea></div>
       <div class="form-row"><label>工作坊引言</label><textarea rows="2" oninput="window.__idxUpdateSpeech(${i},'introduction',this.value)">${esc(sp.introduction || '')}</textarea></div>
       <div class="form-row"><label>講師介紹（可換行與縮排）</label><textarea rows="7" oninput="window.__idxUpdateSpeech(${i},'speakerBio',this.value)">${esc(sp.speakerBio || '')}</textarea></div>
       <div class="form-row">
