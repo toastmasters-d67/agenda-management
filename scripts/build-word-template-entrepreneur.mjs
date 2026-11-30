@@ -337,13 +337,16 @@ const pathways = new Table({
   })],
 });
 
-const TR_W = [PANEL_W - 120 - mm(9) * 3, mm(9), mm(9), mm(9)];
+const TR_TOTAL = PANEL_W - 120 - mm(6);
+const TR_NUM = mm(8.3);
+const TR_W = [TR_TOTAL - TR_NUM * 3, TR_NUM, TR_NUM, TR_NUM];
 const trCell = (text, i, fill) => cell([para(run(text, { size: 17, bold: !!fill, color: fill ? 'FFFFFF' : undefined }),
   { align: i ? C : AlignmentType.LEFT })], TR_W[i], { borders: BOX('AAAAAA'), fill });
 const trRow = (label, a, b, c) => new TableRow({
   children: [trCell(label, 0), trCell(a, 1, TC.g), trCell(b, 2, TC.y), trCell(c, 3, TC.r)],
 });
 const timeRules = new Table({
+  alignment: AlignmentType.CENTER,
   width: { size: TR_W.reduce((s, w) => s + w, 0), type: WidthType.DXA },
   columnWidths: TR_W,
   rows: [
