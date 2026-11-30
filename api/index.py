@@ -6226,7 +6226,7 @@ _AGENDA_TEXT_FIELDS = {
     **{m["key"]: _catalog_desc(m) for m in _ROLE_CATALOG["meta"]},
     **{r["key"]: _catalog_desc(r) for r in _ROLE_CATALOG["roles"] if r.get("kind") != "variety"},
 }
-_SPEECH_KEYS = ("speaker", "title", "duration", "speechLang",
+_SPEECH_KEYS = ("speaker", "title", "duration", "speechLang", "sessionType", "introduction", "speakerBio",
                 "pathwayCode", "pathwayLevel", "pathwayProject")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -6313,7 +6313,7 @@ def _explicit_durations(fields: dict) -> set:
 _DURATION_OVERRIDE_KEYS = {
     "receptionMins": "報到", "openingMins": "開場", "speechMins": "備稿演講（整段）",
     "photoMins": "拍照", "intermissionMins": "中場休息", "topicsMins": "即席問答",
-    "evalMins": "講評（整段）", "closingMins": "結尾", "sharingMins": "會後分享",
+    "evalMins": "講評（整段）", "closingMins": "結尾", "sharingMins": "會後分享", "awardsMins": "贈感謝狀（包含在結尾內）",
 }
 
 
@@ -6362,6 +6362,8 @@ def _apply_agenda_fields(data: dict, fields: dict) -> list:
                     raise HTTPException(status_code=400, detail="speeches 的每一項要是物件")
                 for sk, sv in item.items():
                     if sk in _SPEECH_KEYS and sv is not None:
+                        if sk == "sessionType" and sv not in ("speech", "workshop"):
+                            raise HTTPException(status_code=400, detail="sessionType 只能是 speech 或 workshop")
                         merged[i][sk] = str(sv)
             data["speeches"] = merged
         elif k in ("evaluators", "evalEvaluators"):
@@ -8160,6 +8162,9 @@ _SPEECH_SCHEMA = {
         "title":          {"type": "string", "description": "講題"},
         "duration":       {"type": "string", "description": "時間，例如 5'-7'"},
         "speechLang":     {"type": "string", "enum": ["en", "zh"]},
+        "sessionType": {"type": "string", "enum": ["speech", "workshop"]},
+        "introduction": {"type": "string", "description": "工作坊題目下方的引言"},
+        "speakerBio": {"type": "string", "description": "講師現職與經歷，可換行及縮排"},
         "pathwayCode":    {"type": "string", "description": "學習路徑代碼，例如 PM、DL"},
         "pathwayLevel":   {"type": "string", "description": "等級，例如 L3"},
         "pathwayProject": {"type": "string", "description": "專案名稱（Pathways 目錄上的英文名稱）"},
