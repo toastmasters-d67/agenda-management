@@ -298,10 +298,11 @@ const agenda = new Table({
     ]),
     // Shown only when the meeting has a variety session.
     single('{{#多元單元}}{{時間}}', "{{分鐘}}'", T.variety, '{{主持人}}{{/多元單元}}', { bold: true, fill: GREEN }),
-    sectionHead('{{演講時間}}', "{{演講分鐘}}'", T.prepared, '{{總主持人}}'),
+    sectionHead('{{演講時間}}', "{{備稿分鐘}}'", T.prepared, '{{總主持人}}'),
     // Like the web agenda: the title (TBD while there is none), and the
     // Pathways project on its own line in [ ].
-    sectionRow('{{#演講}}{{時長}}', [txt('{{講題}}{{^講題}}TBD{{/講題}}'), ...when('專案', txt(' [{{專案}}]'))], '{{講者}}{{/演講}}'),
+    sectionRow('{{#備稿演講}}{{時長}}', [txt('{{講題}}{{^講題}}TBD{{/講題}}'), ...when('專案', txt(' [{{專案}}]'))], '{{講者}}{{/備稿演講}}'),
+    single('{{#工作坊}}{{時間}}', "{{分鐘}}'", [txt(EN ? '— Workshop —' : '— 工作坊 —', { bold: true, align: C }), txt('{{講題}}', { bold: true, align: C }), txt('{{引言}}', { align: C })], '{{講者}}\n{{講師介紹}}{{/工作坊}}', { fill: GREEN }),
     single('{{合照時間}}', "{{合照分鐘}}'", T.photo, T.all),
     fullRow(T.intermission, { bold: true, italic: true, fill: GREY_ROW }),
     single('{{即席時間}}', "{{即席分鐘}}'", T.topics, '{{即席主持人}}', { bold: true, fill: GREEN }),
@@ -313,7 +314,8 @@ const agenda = new Table({
     sectionRow('{{語言講評時長}}', T.langEval, '{{語言講評}}'),
     sectionRow('{{總講評時長}}', T.generalEval, '{{總講評}}'),
     sectionRow('{{#講評員講評}}{{時長}}', T.evalEval, '{{姓名}}{{/講評員講評}}'),
-    ...merged('{{閉幕時間}}', "{{閉幕分鐘}}'", [[T.tmeClosing, '{{總主持人}}'], [T.awards, '{{頒獎人}}']]),
+    single('{{閉幕時間}}', "{{主持結尾分鐘}}'", T.tmeClosing, '{{總主持人}}'),
+    single('{{頒獎時間}}', "{{頒獎分鐘}}'", T.awards, '{{頒獎人}}'),
     single('{{分享時間}}', "{{分享分鐘}}'", T.sharing, '{{分享回饋}}'),
   ],
 });
@@ -335,13 +337,16 @@ const pathways = new Table({
   })],
 });
 
-const TR_W = [PANEL_W - 120 - mm(9) * 3, mm(9), mm(9), mm(9)];
+const TR_TOTAL = PANEL_W - 120 - mm(6);
+const TR_NUM = mm(8.3);
+const TR_W = [TR_TOTAL - TR_NUM * 3, TR_NUM, TR_NUM, TR_NUM];
 const trCell = (text, i, fill) => cell([para(run(text, { size: 17, bold: !!fill, color: fill ? 'FFFFFF' : undefined }),
   { align: i ? C : AlignmentType.LEFT })], TR_W[i], { borders: BOX('AAAAAA'), fill });
 const trRow = (label, a, b, c) => new TableRow({
   children: [trCell(label, 0), trCell(a, 1, TC.g), trCell(b, 2, TC.y), trCell(c, 3, TC.r)],
 });
 const timeRules = new Table({
+  alignment: AlignmentType.CENTER,
   width: { size: TR_W.reduce((s, w) => s + w, 0), type: WidthType.DXA },
   columnWidths: TR_W,
   rows: [

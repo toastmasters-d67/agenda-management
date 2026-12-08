@@ -864,6 +864,14 @@ details[open] summary::before { content: "▼ "; }
   align-items: center; margin-top: 1.5mm;
 }
 .tmpl-entrepreneur .rp-qr-item { text-align: center; }
+.tmpl-entrepreneur .rp-tr { margin-left: 3mm; margin-right: 3mm; }
+.tmpl-entrepreneur .rp-qr-items { padding-top: 3mm; }
+.tmpl-entrepreneur .rp-tr-table .tr-lbl { padding-left: 1.3mm; }
+.tmpl-entrepreneur .row-workshop > td { background: #c4dfc0; }
+.tmpl-entrepreneur .workshop-title { text-align: center; vertical-align: middle; }
+.tmpl-entrepreneur .workshop-intro { margin: 4mm 0 0; font-weight: normal; }
+.tmpl-entrepreneur .workshop-bio { white-space: normal; padding-top: 2mm; padding-bottom: 2mm; }
+.tmpl-entrepreneur .workshop-bio > div { margin-top: 1mm; }
 .tmpl-entrepreneur .qr-img { width: 24mm; height: 24mm; display: block; margin: 0 auto; }
 .tmpl-entrepreneur .qr-ph {
   width: 24mm; height: 24mm;

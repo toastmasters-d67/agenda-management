@@ -242,6 +242,7 @@ const durationOverrides = {
   topicsMins: '',
   evalMins: '',
   closingMins: '',
+  awardsMins: '',
   sharingMins: '',
 };
 
@@ -416,6 +417,16 @@ function renderSpeechForms() {
         <label>演講標題 Title</label>
         <textarea rows="2" oninput="window.__idxUpdateSpeech(${i},'title',this.value)">${sp.title}</textarea>
       </div>
+      <div class="form-row">
+        <label>單元類型</label>
+        <select oninput="window.__idxUpdateSpeech(${i},'sessionType',this.value)">
+          <option value="speech" ${sp.sessionType !== 'workshop' ? 'selected' : ''}>指定演講</option>
+          <option value="workshop" ${sp.sessionType === 'workshop' ? 'selected' : ''}>工作坊</option>
+        </select>
+      </div>
+      <div class="form-row"><label>工作坊單元名稱</label><textarea rows="1" placeholder="工作坊" oninput="window.__idxUpdateSpeech(${i},'sessionLabel',this.value)">${esc(sp.sessionLabel || '')}</textarea></div>
+      <div class="form-row"><label>工作坊引言</label><textarea rows="2" oninput="window.__idxUpdateSpeech(${i},'introduction',this.value)">${esc(sp.introduction || '')}</textarea></div>
+      <div class="form-row"><label>講師介紹（可換行與縮排）</label><textarea rows="7" oninput="window.__idxUpdateSpeech(${i},'speakerBio',this.value)">${esc(sp.speakerBio || '')}</textarea></div>
       <div class="form-row">
         <label>講者 Speaker (姓名 + 頭銜)</label>
         <input type="text" class="member-ac" value="${sp.speaker}" oninput="window.__idxUpdateSpeech(${i},'speaker',this.value)" placeholder="e.g. John Smith, TM">
@@ -903,6 +914,7 @@ function buildSpeechAgendaLine(sp) {
 // ================================================================
 function collectData() {
   return {
+    durationOverrides: { ...durationOverrides },
     meetingDate: val('meetingDate'),
     meetingNo: val('meetingNo'),
     meetingTheme: val('meetingTheme'),
@@ -2848,6 +2860,11 @@ export default function AgendaIndexPage() {
                   <input type="number" id="to_closingMins" min="0" max="30" style={{ width: 60 }}
                     placeholder="自動" onInput={(e) => updateDurationOverride('closingMins', e.target.value)} /> <span className="time-unit">分鐘</span>
                   <button className="btn-time-reset" onClick={() => resetDurationOverride('closingMins')} title="還原自動">⟳</button>
+                </div>
+                <div className="time-override-row">
+                  <div className="time-override-label">贈感謝狀（包含在結尾內）</div>
+                  <input type="number" id="to_awardsMins" min="0" max="30" style={{ width: 60 }} placeholder="自動" onInput={(e) => updateDurationOverride('awardsMins', e.target.value)} /> <span className="time-unit">分鐘</span>
+                  <button className="btn-time-reset" onClick={() => resetDurationOverride('awardsMins')} title="還原自動">⟳</button>
                 </div>
                 <div className="time-override-row">
                   <div className="time-override-label">
