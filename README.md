@@ -10,7 +10,7 @@
 | 前端 → 後端 | `/svc/*` 代理（`app/svc/**`） | 瀏覽器只拿得到 httpOnly 的 `auth_token` cookie，代理在伺服器端把它轉成 `Authorization: Bearer` 送到 FastAPI。前端一律用 `lib/api.js` 的 `apiJson()` |
 | 後端 | **FastAPI**（`api/index.py`，單一檔案） | 所有 `/api/*`、OAuth 與 MCP 端點；Vercel 上是 Python serverless function |
 | 資料庫 | Neon PostgreSQL，**Alembic** 管 schema | 見「Database Migration」 |
-| 檔案 | Cloudflare R2（Vercel）／Azure Blob（Azure VM） | 前端拿 presigned URL 直傳。設了 `AZURE_STORAGE_ACCOUNT`／`AZURE_STORAGE_CONTAINER` 就用 Blob，見「檔案儲存：R2 與 Azure Blob」 |
+| 檔案 | Cloudflare R2（Vercel 與樹莓派各用自己的 bucket）；程式也支援 Azure Blob | 前端拿 presigned URL 直傳。設了 `AZURE_STORAGE_ACCOUNT`／`AZURE_STORAGE_CONTAINER` 就用 Blob，見「檔案儲存：R2 與 Azure Blob」 |
 
 ## 專案結構
 
@@ -240,7 +240,7 @@ EntrepreneurAgenda/
 - **移除範本**：「移除範本」按下並儲存後，設定清掉、R2 上的檔案也一併刪除（替換新範本時舊檔同樣刪除；只刪本分會目錄下的檔案）。MCP 用 `set_word_template` 的 `clear: true`。
 - **PDF／JPG 也跟著 Word 版型**：分會**有上傳該場語言的範本**時，議程頁的「下載 PDF／JPG」與 MCP 的 `export_agenda` 都改用 Word 版型——瀏覽器照「下載 Word」同一套程式填好 .docx，送到 `/api/word-render`，伺服器用 LibreOffice 排版成 PDF、poppler 切成每頁一張 JPG。沒有該語言的範本（例如只上傳中文場、這場是英文場）就照舊截網頁議程。設定選單的下載按鈕下方會寫出這次用的是哪一種。
 - **即時預覽也跟著 Word 版型**：同樣的條件（該場語言有上傳範本）下，議程頁右邊的預覽改成 Word 版型——每次改欄位（停 0.3 秒後）就用「下載 Word」同一套程式填好 .docx，交給 [`docx-preview`](https://www.npmjs.com/package/docx-preview) 在瀏覽器裡畫出來，不經過伺服器，所以每個網址都能用。它和 Word 很接近但不是 100% 一樣（分頁位置、字型、填滿頁面的高度可能有差），所以設定選單另有「精確預覽（與輸出相同）」：用 LibreOffice 排一次，就是「下載 Word」的預覽視窗（只有主機有轉檔程式時才出現）。設定選單的「預覽版型」可以切回網頁版型，選擇記在這台瀏覽器。網頁版型在 Word 模式下仍在畫面外照常排版，因為 Word 轉檔失敗時 PDF／JPG 會退回截它。
-  - **只在 Azure VM**：`Dockerfile.api` 裝了 LibreOffice、思源黑體（Noto CJK）、Noto Color Emoji、Liberation（代替 Arial），映像約 740 MB。Vercel 沒有這些，`GET /api/word-render` 回 `available: false`，PDF／JPG 一律用網頁版型。
+  - **只在 Docker 部署（樹莓派）**：`Dockerfile.api` 裝了 LibreOffice、思源黑體（Noto CJK）、Noto Color Emoji、Liberation（代替 Arial），映像約 740 MB。Vercel 沒有這些，`GET /api/word-render` 回 `available: false`，PDF／JPG 一律用網頁版型。
   - **字型**：Windows 的微軟正黑體、新細明體、標楷體不能放進伺服器（授權），`deploy/fonts/99-agenda-fonts.conf` 把它們對應到思源黑體／思源宋體。企業家與 Chill Hi High 的範本直接用 `Noto Sans CJK TC`，PDF 才會與 Word 一致；分會自己做的範本建議也用它。
   - **轉檔失敗**時退回網頁版型並告知原因，不讓下載整個失敗；同一時間只跑一個 LibreOffice（1 vCPU 的 VM），一份約 1 秒。
 - **標記**：範本裡寫 `{{例會主題}}`、`{{總主持人}}` 這類中文標記，下載時換成當次例會資料。完整清單在 `lib/wordExport.js` 的 `WORD_FIELDS` / `WORD_LOOPS`，分會設定視窗的「可用的標記」也是從這份清單產生。
@@ -1122,9 +1122,9 @@ https://<你的網域>/api/mcp
 
 ### 檔案儲存：R2 與 Azure Blob
 
-同一份程式碼，兩個部署用不同的儲存：Vercel（master）用 R2；Azure VM（main）在 `.env` 設 `AZURE_STORAGE_ACCOUNT`、`AZURE_STORAGE_CONTAINER` 後改用 Blob。後端所有讀寫都經過 `api/index.py` 開頭的 `_store_*`，不直接呼叫 `_r2()`。
+Vercel（master）與樹莓派（main）都用 R2（樹莓派用 bucket `clubtools-files`）。程式也支援 Azure Blob（2026-12 以前的 Azure VM 用過）：在 `.env` 設 `AZURE_STORAGE_ACCOUNT`、`AZURE_STORAGE_CONTAINER` 後改用 Blob。後端所有讀寫都經過 `api/index.py` 開頭的 `_store_*`，不直接呼叫 `_r2()`。
 
-- **連線**：用 VM 的 managed identity（`DefaultAzureCredential`，不需要帳號金鑰）。該身分要有容器的「Storage Blob Data Contributor」。使用者指派的身分要再設 `AZURE_CLIENT_ID`。
+- **連線**：`DefaultAzureCredential`：Azure 主機上用 managed identity；其他主機用 service principal 的 `AZURE_TENANT_ID`／`AZURE_CLIENT_ID`／`AZURE_CLIENT_SECRET`。該身分要有容器的「Storage Blob Data Contributor」。使用者指派的身分要再設 `AZURE_CLIENT_ID`。
 - **讀取**：Blob 不開公開讀取，檔案由 `GET /api/files/<key>` 轉送，對外網址是 `PUBLIC_BASE_URL/api/files/<key>`（可用 `FILES_PUBLIC_URL` 改）。不需要登入，跟 R2 的公開 bucket 一樣靠路徑裡的亂數讓網址猜不到，所以 MCP 給的下載連結 Claude 抓得到、IG／Threads 發布也抓得到。除了匯出的 `status.json`，每個檔案都只寫一次，回應帶一年的 `immutable` 快取。
 - **上傳**：取代 R2 presigned PUT 的是後端自己簽的 `PUT /api/files/upload/<key>?ct=&exp=&sig=`（HMAC、限時、限定 Content-Type）。前端與 `/svc/agenda-export` 的上傳流程不變；議程輸出服務在 VM 上直接打 `FASTAPI_BASE_URL`，不繞回 nginx。
 - **舊連結**：Blob 模式下，指向 `R2_PUBLIC_URL` 的連結會對到同一個 key（搬遷保留 key），所以搬遷期間舊連結照常能用。
@@ -1195,90 +1195,39 @@ Push 到 GitHub 的 **`master`** 分支，Vercel 自動部署到正式站；其�
 
 ---
 
-## 正式部署（Azure VM，Docker）
+## 正式部署（樹莓派，Docker）
 
-正式站網址：`https://clubtools.toastmasters.org.tw/`（2026-11 起；DNS 是 CNAME 指到 `postgen-d67.eastasia.cloudapp.azure.com`）。舊網址 `https://postgen-d67.eastasia.cloudapp.azure.com/...`（含更早的 `/club-management/...`）由 nginx 以 308 導到新網域。
+正式站網址：`https://clubtools.toastmasters.org.tw/`。主機是 Raspberry Pi 5（8 GB，Debian 12 arm64），對外只走 Cloudflare Tunnel（主機不開任何 port），管理透過 WireGuard VPN。安裝、設定與日常指令見 [`deploy/pi/README.md`](deploy/pi/README.md)。
 
-`vm-postgen-prod`（Ubuntu 24.04，B1s）與 post-generator 共用。nginx 有兩個 443 區塊：`clubtools.toastmasters.org.tw`（`sites-enabled/postgen-clubtools`，來源 `deploy/nginx-clubtools.conf`）依路徑導流：`/post-generator/` 屬於 post-generator，其餘屬於本專案；`postgen-d67…`（`sites-enabled/postgen`）全部導到新網域。
+（2026-12 以前在 Azure VM `vm-postgen-prod` 上，該 VM 已刪除；舊的部署檔與 nginx 設定見 git 歷史。）
 
 | 元件 | 位置 |
 |------|------|
-| 前端 Next.js（沒有 basePath） | 容器 `web`，`127.0.0.1:3000` |
-| FastAPI | 容器 `api`，`127.0.0.1:8001` |
-| PostgreSQL 16 | 容器 `db`，不對外開 port，資料在 volume `club-management_pgdata` |
-| compose、`.env`、部署腳本 | `/srv/club-management/`（屬於 `deploy` 帳號） |
-| nginx 設定 | `/etc/nginx/snippets/club-management*.conf`、`post-generator.conf`、`old-host-redirect.conf` 與 `sites-available/clubtools`（來源：`deploy/nginx-*.conf`）。新網域的 443 區塊 include `club-management.conf` 與 `post-generator.conf`；舊網址的 443 區塊只 include `old-host-redirect.conf` |
-| 憑證 | Let's Encrypt（certbot webroot `/var/www/certbot`，續期後 reload nginx），新舊網域各一張 |
-| 備份 | `/mnt/backup-disk/club-management/`（另一顆磁碟），每晚一次＋每次部署前一次，保留 14 天 |
+| 前端 Next.js（沒有 basePath） | 容器 `web` |
+| FastAPI | 容器 `api` |
+| 路由（`/api/*`、`/.well-known/*` → api，其他 → web） | 容器 `proxy`（nginx，`deploy/pi/nginx.conf`），只綁 `127.0.0.1:8080` |
+| 對外連線 | 容器 `cloudflared`（Cloudflare Tunnel，Public Hostname 指到 `http://proxy:80`） |
+| PostgreSQL 16 | 容器 `db`，資料在外接硬碟 `/mnt/hdd/postgres_data` |
+| compose、`.env`、部署腳本 | `/srv/club-management/`（來源 `deploy/pi/`） |
+| 檔案 | Cloudflare R2 bucket `clubtools-files` |
+| 備份 | `/mnt/hdd/backups/club-management/`，每晚 03:30（台北）一次＋每次更新前一次，保留 14 天 |
 
 ### CI/CD（`.github/workflows/ci-cd.yml`）
 
-- **PR / push**：`npm run build`、Python 語法與 import 檢查。
-- **push 到 `main`**：build 兩個 image 推到 GHCR（tag 為 commit SHA）→ 把 `deploy/` 的檔案和 `.env` 上傳到 VM → `remote-deploy.sh`：部署前備份 → `alembic upgrade head` → 換版 → 健康檢查。Migration 會自動執行。
-
-GitHub → Settings → Environments → `production` 需要的 secrets：
-
-| Secret | 內容 |
-|--------|------|
-| `VM_HOST` | `postgen-d67.eastasia.cloudapp.azure.com` |
-| `VM_USER` | `deploy` |
-| `VM_SSH_KEY` | 本專案專用的部署私鑰（公鑰在 VM 的 `/home/deploy/.ssh/authorized_keys`） |
-| `VM_SSH_KNOWN_HOSTS` | `ssh-keyscan postgen-d67.eastasia.cloudapp.azure.com` 的輸出 |
-| `PROD_ENV_FILE` | 整份 `.env` 內容，欄位見 `deploy/env.production.example` |
+- **PR / push**：測試、`npm run build`、Python 語法與 import 檢查、從空資料庫跑完全部 migration。
+- **push 到 `main`**：api／web 映像在原生 runner 上分別建 arm64 與 amd64，推到 GHCR，貼上 commit SHA 與 `latest`（兩個映像一起換）。
+- **部署**：GitHub 不連進主機。樹莓派的 `club-management-update.timer` 每 5 分鐘跑 `deploy/pi/update.sh`：拉 `latest`，有新版就備份 → `alembic upgrade head` → 換容器 → 健康檢查，失敗換回上一版。從合併到上線約 10～15 分鐘。
 
 ### 部署網址要注意的地方
 
 - 程式仍支援子路徑部署（`NEXT_PUBLIC_BASE_PATH`，build 時寫進 bundle）：手寫的 `<a href>`、`<img src>`、`fetch()`、`location.href` 都要透過 `lib/basePath.js` 的 `withBase()`。正式站與 Vercel 都不設。
-- 登入 cookie 的 path 跟著 basePath（根目錄就是 `/`）。post-generator 的 cookie 叫 `sid`、path 是 `/post-generator`，不會互相干擾。
+- 登入 cookie 的 path 跟著 basePath（根目錄就是 `/`）。
 - FastAPI 經由 `/svc` 代理收到的 Host 是 `api:8001`，所以 OAuth / MCP 的 issuer 與 resource 以 `PUBLIC_BASE_URL` 為準；Microsoft 登入的回呼網址以 `PUBLIC_ORIGIN` 為準。
 - Microsoft 登入（Entra，應用程式 ClubManagementPlatform）的 redirect URI 要登記 `https://clubtools.toastmasters.org.tw/svc/auth/microsoft/callback`；各分會自己的 Meta App 要登記 `https://clubtools.toastmasters.org.tw/club`。
 - MCP 端點是 `https://clubtools.toastmasters.org.tw/api/mcp`。MCP 客戶端不跟隨導向，換網址後要改設定、重新授權。
-- Azure Blob 的檔案連結存成 `PUBLIC_BASE_URL/api/files/...`；migration 0028 把舊的 `/club-management/api/files/` 連結改成根目錄，0029 把 `postgen-d67…` 的連結改成新網域。
+- 舊的 `/club-management/...` 網址由 proxy 以 308 導到根目錄（相對路徑轉址）。
 - **MCP 的 `export_agenda`（議程 PDF／JPG）**用無頭 Chromium 開議程頁截圖。`node_modules` 裡內建的 Chromium 是給 Vercel 的 Amazon Linux 版本，在 Alpine 跑不起來，所以 `Dockerfile.web` 另外 `apk add chromium font-noto-cjk font-noto-emoji`（沒有中文字型，議程上的中文會全部變成方框），並把執行檔連到固定的 `/usr/local/bin/agenda-chromium`、設成 `CHROME_EXECUTABLE_PATH`。route 會開 `http://127.0.0.1:3000/agenda`（同一個容器、加上 basePath），不需要額外設定網址。這讓 web 映像大約多 200 MB。
-
-### 從 `/club-management` 搬到根目錄（2026-11，在 VM 上手動做一次）
-
-同時把 post-generator 搬到 `/post-generator/`（它需要支援子路徑的版本，見 post-generator repo）。順序：
-
-1. **post-generator 先上支援子路徑的版本**，並把 `/srv/post-generator/.env` 的 `PUBLIC_BASE_URL` 改成 `https://postgen-d67.eastasia.cloudapp.azure.com/post-generator`（`CORS_ORIGINS` 維持 `https://postgen-d67.eastasia.cloudapp.azure.com`，不帶路徑）。
-2. **GitHub secret `PROD_ENV_FILE`**：`PUBLIC_BASE_URL` 去掉 `/club-management`。
-3. **nginx**：把 `deploy/nginx-club-management.conf`、`deploy/nginx-post-generator.conf` 複製成 `/etc/nginx/snippets/club-management.conf`、`/etc/nginx/snippets/post-generator.conf`；`/etc/nginx/sites-enabled/postgen` 的 443 區塊裡，**刪掉原本屬於 post-generator 的 `location /` 與 `location = /health`**，加上 `include snippets/post-generator.conf;`（`club-management.conf` 原本就有 include）。`sudo nginx -t` 通過後**先不要 reload**。
-4. **合併同步 PR 到 `main`**，等 CI/CD 部署完成（migration 0028 會改寫檔案連結），馬上 `sudo systemctl reload nginx`。部署完到 reload 之間網站會打不開，挑沒人用的時間做。
-5. **post-generator 重啟**（`cd /srv/post-generator && docker compose up -d`）讓新的 `PUBLIC_BASE_URL` 生效。
-6. **Entra**：Microsoft 登入的 redirect URI 加上 `https://postgen-d67.eastasia.cloudapp.azure.com/svc/auth/microsoft/callback`（舊的觀察一陣子再刪）；Meta 的 redirect URI 同樣更新。
-7. **MCP 客戶端**：本系統改連 `https://postgen-d67.eastasia.cloudapp.azure.com/api/mcp`，post-generator 改連 `.../post-generator/mcp`，都要重新授權。
-8. 驗證：`/` 開本系統登入頁、`/club-management/agenda` 導到 `/agenda`、`/post-generator/` 開 post-generator、議程裡的 Word 範本與圖片能下載。
-
-使用者需要重新登入一次（cookie 的 path 變了）。
-
-### 換到正式網域 clubtools.toastmasters.org.tw（2026-11，在 VM 上手動做一次）
-
-1. **DNS**：`clubtools.toastmasters.org.tw` CNAME 到 `postgen-d67.eastasia.cloudapp.azure.com`（不經 proxy）。
-2. **憑證與 nginx**：`sites-available/postgen` 的 80 區塊 `server_name` 加上新網域並 reload；用 `deploy/nginx-clubtools.conf` 開頭註解的 certbot 指令簽憑證；把 `deploy/nginx-clubtools.conf` 複製成 `sites-available/clubtools`，連結為 `sites-enabled/postgen-clubtools`，`nginx -t` 後 reload。此時新舊網址都能用。
-3. **Entra**：redirect URI 加上 `https://clubtools.toastmasters.org.tw/svc/auth/microsoft/callback`（舊的先留著）。
-4. **GitHub secret `PROD_ENV_FILE`**：`PUBLIC_ORIGIN`、`PUBLIC_BASE_URL` 改成 `https://clubtools.toastmasters.org.tw`。
-5. **部署**（push 到 `main` 或手動跑 workflow）：migration 0029 會改寫檔案連結。
-6. **post-generator**：`/srv/post-generator/.env` 的 `PUBLIC_BASE_URL` 改成 `https://clubtools.toastmasters.org.tw/post-generator`，`CORS_ORIGINS` 改成 `https://clubtools.toastmasters.org.tw,https://postgen-d67.eastasia.cloudapp.azure.com`（過渡期兩個都列），`docker compose up -d --no-build app`。詳見 post-generator repo 的 `docs/部署與維運.md` §9.11。
-7. **舊網址導向**：`deploy/nginx-old-host-redirect.conf` 複製成 `/etc/nginx/snippets/old-host-redirect.conf`；`sites-available/postgen` 的 443 區塊把兩行 include（`club-management.conf`、`post-generator.conf`）換成 `include snippets/old-host-redirect.conf;`，`nginx -t` 後 reload。
-8. **MCP 客戶端**改連 `https://clubtools.toastmasters.org.tw/api/mcp`（post-generator 是 `.../post-generator/mcp`）並重新授權；接了 Meta 的分會在自己的 Meta App 加上 `https://clubtools.toastmasters.org.tw/club`。
-9. 驗證：新網域登入（含 Microsoft）、`/.well-known/oauth-protected-resource` 的 resource 是新網域、議程裡的 Word 範本與圖片能下載、`/post-generator/` 能登入、舊網址（含 `/post-generator/`）導到新網域。
-
-使用者需要重新登入一次（cookie 綁網域）。
-
----
-
-### PostGenerator 退役（在 VM 上手動做）
-
-PostGenerator 的生成引擎已經在本專案裡（見「受控生成」），它原本的服務可以停掉。資料不搬（2026-11 決定重新開始）。2026-11 決定先保留，搬到 `/post-generator/`（見上一節）。要退役時，這些步驟動到正式環境，**要人手動做**：
-
-1. **先通知 PostGenerator 的使用者**改用本系統的「社群發文」，並提醒他們 PostGenerator 上的歷史專案不會搬過來。
-2. **最後備份一次**：`docker compose -f /srv/post-generator/docker-compose.yml exec app python -m app.tools.backup`，確認 `/data/backups` 有新檔。
-3. **停服務但先留 volume**：`cd /srv/post-generator && docker compose down`（不要加 `-v`，觀察一段時間再刪）。
-4. **nginx**：`/etc/nginx/sites-enabled/postgen` 的 443 區塊拿掉 `include snippets/post-generator.conf;`，`sudo nginx -t && sudo systemctl reload nginx`。PostGenerator 自己的 MCP 連線會失效，那是預期的，改連本系統的 `/api/mcp`。
-5. **GitHub**：`toastmasters-d67/post-generator` 設為 Archived（唯讀），停用它的 Deploy workflow。
-6. 觀察一兩週沒問題後再 `docker volume rm` 掉 PostGenerator 的 volume、刪除 GHCR 上的舊 image。B1s 的記憶體會因此寬鬆一些。
-
-本專案這邊不需要新的環境變數；**正式環境不可以設 `LLM_FAKE`**（設了會用假模型產文案）。
+- **正式環境不可以設 `LLM_FAKE`**（設了會用假模型產文案）。
 
 ---
 
