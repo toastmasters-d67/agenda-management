@@ -1,0 +1,15 @@
+# /etc/systemd/system/club-management-update.service
+# 由 club-management-update.timer 觸發；手動跑：sudo systemctl start club-management-update
+# 看紀錄：journalctl -u club-management-update -n 100
+[Unit]
+Description=club-management: pull new images from GHCR and redeploy
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# 要在 docker 群組、且已 docker login ghcr.io 的帳號（~/.docker/config.json）
+User=developer
+WorkingDirectory=/srv/club-management
+ExecStart=/srv/club-management/update.sh
+TimeoutStartSec=30min
