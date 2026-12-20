@@ -32,6 +32,7 @@ import './agenda.css';
 import { withBase } from '@/lib/basePath';
 import { WORD_DEFAULT_TEMPLATE, buildWordData, fillWordTemplate, wordTemplateErrors,
          wordLayoutUrl, wordDownloadUrl } from '@/lib/wordExport';
+import { printedSpeeches } from '@/lib/workshop';
 import { matchWordLayout, parseForPreview } from '@/lib/docxPreviewFix';
 import SearchableSelect from '@/components/SearchableSelect';
 
@@ -701,7 +702,9 @@ function parseTimeRange(str) {
   return { start: minsToTime(+m[1] * 60 + +m[2]), end: minsToTime(+m[3] * 60 + +m[4]) };
 }
 
-function calcTimes(spList) {
+function calcTimes(allSpeeches) {
+  // Time the slots that print (lib/workshop.js printedSpeeches), not blank trailing ones.
+  const spList = printedSpeeches(allSpeeches);
   const validTime = (s) => /^\d{1,2}:\d{2}$/.test((s || '').trim());
   const getTime = (key, auto) => (validTime(timeOverrides[key]) ? timeOverrides[key].trim() : auto);
   const validDur = (s) => { const n = parseInt(s, 10); return !isNaN(n) && n >= 0; };
@@ -1005,7 +1008,9 @@ function applyPreviewScale() {
 }
 
 function updatePreview() {
+  // The agenda prints the filled slots only; the editor keeps every slot.
   const data = collectData();
+  data.speeches = printedSpeeches(data.speeches);
   const preview = document.getElementById('agendaPreview');
   const pagesWrap = document.getElementById('agendaPages');
   if (!preview || !pagesWrap) return;
@@ -1071,15 +1076,19 @@ let previewMode = null;            // 'word' | 'web'; null = not read from stora
 let wordPreviewTimer = null;
 let wordPreviewSeq = 0;            // a newer render makes older ones drop their result
 
+// Unless someone picked a layout (預覽版型), the preview shows what 下載 PDF /
+// JPG will produce: the Word layout where the server can lay it out, the web
+// layout where it cannot (Vercel has no LibreOffice). A Word preview over a web
+// download had them disagree — blank speech slots, row heights.
 function wordPreviewActive() {
   if (previewMode === null) {
     try {
-      previewMode = localStorage.getItem(PREVIEW_MODE_KEY) === 'web' ? 'web' : 'word';
-    } catch {
-      previewMode = 'word';
-    }
+      const saved = localStorage.getItem(PREVIEW_MODE_KEY);
+      if (saved === 'web' || saved === 'word') previewMode = saved;
+    } catch {}
   }
-  return previewMode === 'word' && !!wordLayoutUrl(getActiveClub(), lang);
+  const mode = previewMode || (wordRenderAvailable === false ? 'web' : 'word');
+  return mode === 'word' && !!wordLayoutUrl(getActiveClub(), lang);
 }
 
 /** Show the layout the preview is in, and redraw the Word one after an edit. */
@@ -1092,7 +1101,11 @@ function syncPreviewMode() {
   const modeLabel = document.getElementById('previewModeLabel');
   if (modeLabel) modeLabel.textContent = word ? '切換網頁版型' : '切換 Word 版型';
   const label = document.getElementById('previewLabel');
-  if (label) label.textContent = word ? '預覽（Word 版型・即時更新）' : '預覽（即時更新）';
+  if (label) {
+    label.textContent = !word ? '預覽（即時更新）'
+      : wordRenderAvailable === false ? '預覽（Word 版型・僅下載 Word 用；PDF／JPG 為網頁版型）'
+        : '預覽（Word 版型・即時更新）';
+  }
   updateExactPreviewItem();
   clearTimeout(wordPreviewTimer);
   if (word) {
@@ -1829,6 +1842,8 @@ async function canRenderWord() {
       wordRenderAvailable = false;
     }
     updateExportNote();
+    syncPreviewMode();   // the default preview layout follows the answer
+    requestAnimationFrame(applyPreviewScale);
   }
   return wordRenderAvailable;
 }

@@ -159,3 +159,24 @@ body {
 /* 建議時長 / 演講目標 columns on the 專案 tab */
 .pw-table textarea.pw-dur { width: 120px; resize: vertical; field-sizing: content; max-height: 160px; }
 .pw-table textarea.pw-obj { width: 100%; min-width: 180px; resize: vertical; field-sizing: content; max-height: 160px; }
+
+/* ================================================================
+   EDUCATION SERIES + MEETING ROLES TABS
+================================================================ */
+.pw-badge.pw-series { color: #004165; background: #e6f0f7; margin-right: 6px; }
+.pw-series-select, .pw-filter {
+  padding: 5px 6px; border: 1px solid #e2e8f0; border-radius: 6px; font-size: 12px; background: #fff;
+}
+.pw-levels-wide { grid-template-columns: 1fr; }
+.pw-role {
+  display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 12.5px;
+}
+.pw-role input[type=text], .pw-role input[type=number] {
+  padding: 5px 8px; border: 1px solid #e2e8f0; border-radius: 6px; font-size: 12.5px; min-width: 0;
+}
+.pw-role input:focus { outline: none; border-color: #004165; }
+.pw-role .grow { flex: 1; }
+.pw-role-times { display: inline-flex; align-items: center; gap: 4px; color: #64748b; font-size: 11px; white-space: nowrap; }
+.pw-role-times input { width: 48px; }
+.pw-role .pw-item-actions { float: none; }
+.pw-role-add { font-size: 12px; padding: 5px 12px; }

@@ -2354,6 +2354,8 @@ def fetch_roles_sheet(club_id: int, user: dict = Depends(require_club_admin_or_a
 
 _PATHWAY_CODE_RE = re.compile(r"^[A-Z]{2,4}$")
 _PATHWAY_LEVELS = ("1", "2", "3", "4", "5")
+# Education Series (migration 0030): '' = an ordinary Pathways project.
+_PATHWAY_SERIES = ("", "SCS", "BSS", "LES")
 
 
 class PathwayProjectItem(BaseModel):
@@ -2363,6 +2365,7 @@ class PathwayProjectItem(BaseModel):
     duration: str = ""          # suggested speech length, e.g. 5'-7', or a bulleted list (0025, 0027)
     objectives: str = ""        # 演講目標 (中文) — the Word mark {{演講目標}} on 國語 speeches
     objectivesEn: str = ""      # speech objectives (English) — {{演講目標}} on English speeches
+    series: str = ""            # Education Series presentation: SCS / BSS / LES (0030)
 
 
 class PathwayItem(BaseModel):
@@ -2373,16 +2376,31 @@ class PathwayItem(BaseModel):
     required: Dict[str, List[str]] = {}   # level → project English names, in order
 
 
+class PathwayRoleOption(BaseModel):
+    en: str
+    zh: str = ""
+
+
+class PathwayRoleRequirement(BaseModel):
+    times: int = 1                        # serve this many times …
+    options: List[PathwayRoleOption]      # … in any one of these roles
+
+
 class PathwayCatalogRequest(BaseModel):
     projects: List[PathwayProjectItem]
     paths: List[PathwayItem]
     electives: Dict[str, List[str]] = {}  # level → project English names, in order
+    # Both apply to every non-legacy path (0030). Left out = kept as stored,
+    # so an older page saving without them doesn't wipe them.
+    education: Optional[Dict[str, List[str]]] = None           # level → Education Series names
+    roles: Optional[Dict[str, List[PathwayRoleRequirement]]] = None  # level → requirements
 
 
 def _load_pathway_catalog(cur) -> dict:
-    cur.execute("SELECT id, name_en, name_zh, duration, objectives, objectives_en FROM pathway_projects"
+    cur.execute("SELECT id, name_en, name_zh, duration, objectives, objectives_en, series FROM pathway_projects"
                 " ORDER BY sort_order, id")
-    projects = [{"id": r[0], "en": r[1], "zh": r[2], "duration": r[3], "objectives": r[4], "objectivesEn": r[5]}
+    projects = [{"id": r[0], "en": r[1], "zh": r[2], "duration": r[3], "objectives": r[4], "objectivesEn": r[5],
+                 "series": r[6]}
                 for r in cur.fetchall()]
 
     cur.execute("SELECT code, name_en, name_zh, legacy FROM pathways ORDER BY sort_order, code")
@@ -2407,7 +2425,22 @@ def _load_pathway_catalog(cur) -> dict:
     for level, name in cur.fetchall():
         electives.setdefault(str(level), []).append(name)
 
-    return {"projects": projects, "paths": paths, "electives": electives}
+    cur.execute("""
+        SELECT e.level, p.name_en
+        FROM pathway_education e JOIN pathway_projects p ON p.id = e.project_id
+        ORDER BY e.level, e.sort_order
+    """)
+    education: Dict[str, List[str]] = {}
+    for level, name in cur.fetchall():
+        education.setdefault(str(level), []).append(name)
+
+    cur.execute("SELECT level, times, options FROM pathway_level_roles ORDER BY level, sort_order, id")
+    roles: Dict[str, list] = {}
+    for level, times, options in cur.fetchall():
+        roles.setdefault(str(level), []).append({"times": times, "options": parse_jsonb(options) or []})
+
+    return {"projects": projects, "paths": paths, "electives": electives,
+            "education": education, "roles": roles}
 
 
 def _clean_name(s: str) -> str:
@@ -2439,10 +2472,14 @@ def put_pathways(req: PathwayCatalogRequest, user: dict = Depends(require_system
         if en.lower() in seen:
             raise HTTPException(status_code=400, detail=f"專案名稱重複：{en}")
         seen.add(en.lower())
+        series = _clean_name(p.series).upper()
+        if series not in _PATHWAY_SERIES:
+            raise HTTPException(status_code=400, detail=f"{en}：不明的教育系列「{p.series}」")
         projects.append({"id": p.id, "en": en, "zh": zh, "duration": _clean_text_block(p.duration),
                          "objectives": _clean_text_block(p.objectives),
-                         "objectives_en": _clean_text_block(p.objectivesEn)})
+                         "objectives_en": _clean_text_block(p.objectivesEn), "series": series})
     known = {p["en"] for p in projects}
+    series_of = {p["en"]: p["series"] for p in projects}
 
     def level_lists(raw: Dict[str, List[str]], where: str) -> Dict[int, List[str]]:
         out = {}
@@ -2474,6 +2511,31 @@ def put_pathways(req: PathwayCatalogRequest, user: dict = Depends(require_system
         paths.append({"code": code, "en": en, "zh": _clean_name(p.zh), "legacy": p.legacy,
                       "required": level_lists(p.required, code)})
     electives = level_lists(req.electives, "選修清單")
+
+    education = None
+    if req.education is not None:
+        education = level_lists(req.education, "教育系列")
+        for names in education.values():
+            for n in names:
+                if not series_of[n]:
+                    raise HTTPException(status_code=400, detail=f"教育系列：「{n}」不是教育系列簡報")
+
+    roles = None
+    if req.roles is not None:
+        roles = {}
+        for level, reqs in req.roles.items():
+            if level not in _PATHWAY_LEVELS:
+                raise HTTPException(status_code=400, detail="會議角色：等級必須是 1～5")
+            clean = []
+            for r in reqs:
+                options = [{"en": _clean_name(o.en), "zh": _clean_name(o.zh)} for o in r.options]
+                options = [o for o in options if o["en"]]
+                if not options:
+                    raise HTTPException(status_code=400, detail=f"會議角色：第 {level} 級有一項沒有填角色")
+                if not 1 <= r.times <= 9:
+                    raise HTTPException(status_code=400, detail=f"會議角色：第 {level} 級的次數須為 1～9")
+                clean.append((r.times, options))
+            roles[int(level)] = clean
 
     renamed_agendas = 0
     with get_db() as conn:
@@ -2508,17 +2570,17 @@ def put_pathways(req: PathwayCatalogRequest, user: dict = Depends(require_system
             cur.execute("DELETE FROM pathway_projects WHERE NOT (id = ANY(%s))", (keep or [0],))
             cur.execute("UPDATE pathway_projects SET name_en = '#parked#' || id WHERE id = ANY(%s)", (keep or [0],))
             ids = {p["en"]: p["id"] for p in projects if p["id"] is not None}
-            kept = [(p["id"], p["en"], p["zh"], p["duration"], p["objectives"], p["objectives_en"], order)
+            kept = [(p["id"], p["en"], p["zh"], p["duration"], p["objectives"], p["objectives_en"], p["series"], order)
                     for order, p in enumerate(projects) if p["id"] is not None]
-            added = [(p["en"], p["zh"], p["duration"], p["objectives"], p["objectives_en"], order)
+            added = [(p["en"], p["zh"], p["duration"], p["objectives"], p["objectives_en"], p["series"], order)
                      for order, p in enumerate(projects) if p["id"] is None]
             if kept:
                 batch("UPDATE pathway_projects AS p SET name_en = v.en, name_zh = v.zh, duration = v.d,"
-                      " objectives = v.obj, objectives_en = v.obj_en, sort_order = v.o, updated_at = NOW()"
-                      " FROM (VALUES %s) AS v(id, en, zh, d, obj, obj_en, o) WHERE p.id = v.id",
-                      kept, template="(%s::int, %s::text, %s::text, %s::text, %s::text, %s::text, %s::int)")
+                      " objectives = v.obj, objectives_en = v.obj_en, series = v.s, sort_order = v.o, updated_at = NOW()"
+                      " FROM (VALUES %s) AS v(id, en, zh, d, obj, obj_en, s, o) WHERE p.id = v.id",
+                      kept, template="(%s::int, %s::text, %s::text, %s::text, %s::text, %s::text, %s::text, %s::int)")
             if added:
-                rows = batch("INSERT INTO pathway_projects (name_en, name_zh, duration, objectives, objectives_en, sort_order)"
+                rows = batch("INSERT INTO pathway_projects (name_en, name_zh, duration, objectives, objectives_en, series, sort_order)"
                              " VALUES %s RETURNING id, name_en", added, fetch=True)
                 ids.update({en: pid for pid, en in rows})
 
@@ -2538,6 +2600,20 @@ def put_pathways(req: PathwayCatalogRequest, user: dict = Depends(require_system
             elective_rows = [(level, ids[n], j) for level, names in electives.items() for j, n in enumerate(names)]
             if elective_rows:
                 batch("INSERT INTO pathway_electives (level, project_id, sort_order) VALUES %s", elective_rows)
+            if education is not None:
+                # Projects that were deleted above took their rows with them
+                # (ON DELETE CASCADE); the rest is rewritten from the payload.
+                cur.execute("DELETE FROM pathway_education")
+                education_rows = [(level, ids[n], j) for level, names in education.items() for j, n in enumerate(names)]
+                if education_rows:
+                    batch("INSERT INTO pathway_education (level, project_id, sort_order) VALUES %s", education_rows)
+            if roles is not None:
+                cur.execute("DELETE FROM pathway_level_roles")
+                role_rows = [(level, j, times, json.dumps(options, ensure_ascii=False))
+                             for level, reqs in roles.items() for j, (times, options) in enumerate(reqs)]
+                if role_rows:
+                    batch("INSERT INTO pathway_level_roles (level, sort_order, times, options) VALUES %s",
+                          role_rows, template="(%s::smallint, %s::int, %s::smallint, %s::jsonb)")
 
             # ---- follow renames into saved agendas (all clubs — the catalog is global)
             if renames:

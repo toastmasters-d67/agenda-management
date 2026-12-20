@@ -839,6 +839,8 @@ IG 的取得方式是**從粉專身上取**（`instagram_business_account`），
 | `pathway_projects` | 專案中英名稱、建議時長（`duration`）、演講目標中文（`objectives`，migration `0025`）與英文（`objectives_en`，`0027`）、排序 |
 | `pathway_required` | 每條路徑各級的必修專案（第 1 級、指導計畫、回顧路徑都明列，程式不預設任何規則） |
 | `pathway_electives` | 各級選修清單，所有路徑共用；某專案若是該路徑的必修，就不會出現在該路徑的選修選單 |
+| `pathway_education` | 各級可選的教育系列簡報（migration `0030`），所有現行路徑共用 |
+| `pathway_level_roles` | 各級須擔任的會議角色（`0030`）：每列一項要求，擔任 `times` 次、`options`（`[{en, zh}]`）任選其一 |
 
 - **全站共用**：目錄不分分會，只有 `system_admin` 能改。前端 `lib/pathways.js` 在頁面初始化時 `loadPathways()` 取一次，之後同步讀取。
 - **整份存檔**：編輯頁把整份目錄當草稿，`PUT /api/pathways` 在一個 transaction 裡整份取代，不會存到一半。
@@ -846,6 +848,10 @@ IG 的取得方式是**從粉專身上取**（`instagram_business_account`），
 - **路徑代碼建立後不可改**：議程以代碼記錄路徑；要換代碼請新增路徑再刪除舊的，已存的舊代碼會落在「其他／自訂」文字框。
 - **建議時長**：議程編輯器、角色安排頁（下拉與匯入）、MCP（`create_agenda`／`update_agenda`／`set_roles`／`import_roles_sheet`）換專案時，演講時長若是空白、預設的 `5'-7'`，或是上一個專案自動帶入的值，就換成新專案的建議時長（新專案沒有建議時長就回到 `5'-7'`）；手動改過的時長不動。規則在 `lib/pathways.js` 的 `suggestedDuration()`，後端 `_suggested_duration()` 是同一套。專案有好幾段或選項時，建議時長可以分行列點：這種不自動帶入，只在議程編輯器的時長欄下方提示。
 - **演講目標**：Word 範本 `{{#演講}}` 迴圈裡的 `{{演講目標}}`，網頁議程版型不印。依該場演講的「演講語言」印中文（國語）或英文（英語），其中一種沒填就用另一種。初始內容取自官方講評表（中文：繁中講評表的「目的敘述」，`0026`；英文：英文 evaluation resource 的 Purpose Statement，`0027`）。
+- **2025/10 Pathways 加強版**（`0030`，只適用非 legacy 的現行路徑）：
+  - **教育系列簡報**：成功分會系列（SCS）、更佳講者系列（BSS）、卓越領導系列（LES）的簡報存成 `pathway_projects` 的一筆，`series` 欄標系列（一般專案是空字串），所以議程選用、中英文顯示、改名跟著改、建議時長（預設 `10'-15'`）都和專案一樣。第 3 級須 1 場 SCS，第 4 級 SCS、BSS 各 1 場，第 5 級 SCS、LES 各 1 場。議程與角色安排的專案選單在每級的必修、選修之後依系列列出；選了只在一個等級出現的簡報、等級還空著時，會自動帶入等級。
+  - **會議角色**：每級開頭須擔任的角色，只能在進行該級期間擔任。目前只在 `/pathways` 的「會議角色」分頁維護與查閱，`lib/pathways.js` 的 `levelRoles()` 提供給日後的進度追蹤。
+  - 初始資料取自官方 Pathways FAQ（Pathways Enhancements Q9–Q12）與 Toastmasters Magazine 2025/10〈Pathways Additions Arrive〉；BSS、LES 的講題清單官網需登入才看得到，種子用的是兩系列公開的模組名稱，請以 Base Camp 為準在管理頁核對。中文名稱是本系統自譯。
 - **三個欄位都保留手動輸入**：學習路徑、等級、專案名稱都有「其他／自訂」選項，選了會出現文字框可自由輸入。目錄裡沒有的值（手動輸入的、Sheet 匯入的 `4-1`、已刪除的路徑）開啟時直接顯示在文字框裡，可繼續編輯，開啟議程不會改寫資料。
 
 ---
