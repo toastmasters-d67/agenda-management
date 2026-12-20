@@ -1,0 +1,78 @@
+# 樹莓派（Raspberry Pi 5，8 GB，arm64）上的正式環境，放在 /srv/club-management/，
+# 旁邊是 .env（範本：env.example）。安裝步驟見 README.md。
+#
+# 對外只靠 Cloudflare Tunnel：cloudflared 由內往外連到 Cloudflare，主機不開任何 port。
+# 路由由 proxy（nginx）負責，規則與舊 VM 的 nginx-club-management.conf 相同：
+#   /api/*、/.well-known/* → api，其他 → web。
+# proxy 另外綁 127.0.0.1:8080，給 update.sh 的健康檢查與本機除錯用。
+#
+# 映像由 CI 建好推到 GHCR（amd64 + arm64）；update.sh 定時拉 latest。
+name: club-management
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    command: >
+      postgres
+      -c shared_buffers=256MB
+      -c max_connections=50
+      -c work_mem=8MB
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-agenda}
+      POSTGRES_USER: ${POSTGRES_USER:-agenda}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    # 資料放在外接硬碟，不放 SD 卡。/mnt/hdd 必須在 Docker 啟動前掛好（見 README），
+    # 否則 Docker 會在 SD 卡上建一個空目錄，Postgres 就以空資料庫啟動。
+    volumes:
+      - /mnt/hdd/postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    image: ghcr.io/toastmasters-d67/agenda-management-api:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agenda}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-agenda}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    image: ghcr.io/toastmasters-d67/agenda-management-web:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    # Chromium 的子行程會交給 PID 1；node 不會回收，要 init 才不會累積殭屍行程。
+    init: true
+    env_file: .env
+    environment:
+      FASTAPI_BASE_URL: http://api:8001
+    depends_on:
+      - api
+
+  proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+      - web
+    ports:
+      - "127.0.0.1:8080:80"
+
+  # 要等 .env 填了 CLOUDFLARE_TUNNEL_TOKEN 並設 COMPOSE_PROFILES=tunnel 才會啟動，
+  # 在那之前可以先只在本機（http://127.0.0.1:8080）測試。
+  # Tunnel 的 Public Hostname 在 Cloudflare 後台設成 http://proxy:80。
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - proxy

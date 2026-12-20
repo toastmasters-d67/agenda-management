@@ -1,0 +1,11 @@
+# /etc/systemd/system/club-management-update.timer
+# 啟用：sudo systemctl enable --now club-management-update.timer
+[Unit]
+Description=club-management: check GHCR for new images every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

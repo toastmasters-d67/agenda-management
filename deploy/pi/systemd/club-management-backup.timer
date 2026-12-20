@@ -1,0 +1,12 @@
+# /etc/systemd/system/club-management-backup.timer
+# 啟用：sudo systemctl enable --now club-management-backup.timer
+[Unit]
+Description=club-management: nightly backup at 03:30 Asia/Taipei
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 Asia/Taipei
+# 樹莓派在 03:30 關機的話，開機後補做
+Persistent=true
+
+[Install]
+WantedBy=timers.target
