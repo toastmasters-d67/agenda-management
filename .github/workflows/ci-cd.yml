@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     # A throwaway database for the API tests (tests/test_governed_posts.py):
     # the full Alembic history runs against it first, so a migration that
-    # cannot apply to an empty database fails here, not on the VM.
+    # cannot apply to an empty database fails here, not on the Raspberry Pi.
     services:
       postgres:
         image: postgres:16-alpine
@@ -55,7 +55,7 @@ jobs:
           alembic upgrade head
           pytest -q tests
 
-  # 映像分平台各自在原生 runner 上建（amd64：舊的 Azure VM；arm64：樹莓派），
+  # 映像分平台各自在原生 runner 上建（arm64：樹莓派；amd64：一般 x86 主機），
   # 先以 digest 推上 GHCR，再由 publish-images 合成同一個多平台標籤。
   # 原生 arm64 runner（ubuntu-24.04-arm）公開 repo 免費，不必用 QEMU 模擬。
   build-image:
@@ -148,48 +148,6 @@ jobs:
             docker buildx imagetools inspect "$name:$IMAGE_TAG"
           done
 
-  deploy:
-    needs: publish-images
-    runs-on: ubuntu-latest
-    environment: production
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      packages: read   # VM 用 GITHUB_TOKEN 登入 GHCR 拉映像
-    env:
-      IMAGE_TAG: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@v4
-
-      # deploy 帳號（docker 群組）的 SSH key；VM 上其他專案用的是另一把。
-      - name: Set up SSH
-        env:
-          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
-          VM_SSH_KNOWN_HOSTS: ${{ secrets.VM_SSH_KNOWN_HOSTS }}
-        run: |
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_deploy
-          chmod 600 ~/.ssh/id_deploy
-          printf '%s\n' "$VM_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-
-      - name: Upload compose files and .env
-        env:
-          PROD_ENV_FILE: ${{ secrets.PROD_ENV_FILE }}
-          TARGET: ${{ secrets.VM_USER }}@${{ secrets.VM_HOST }}
-        run: |
-          umask 077
-          printf '%s\n' "$PROD_ENV_FILE" > deploy/.env
-          chmod 755 deploy/*.sh
-          scp -i ~/.ssh/id_deploy -p \
-            deploy/docker-compose.yml deploy/remote-deploy.sh deploy/backup.sh deploy/.env \
-            "$TARGET:/srv/club-management/"
-
-      - name: Deploy on VM
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET: ${{ secrets.VM_USER }}@${{ secrets.VM_HOST }}
-        run: |
-          printf '%s\n' "$GHCR_TOKEN" | ssh -i ~/.ssh/id_deploy "$TARGET" \
-            "IMAGE_TAG='$IMAGE_TAG' REGISTRY_USER='${{ github.actor }}' /srv/club-management/remote-deploy.sh"
+  # 部署不在這裡：樹莓派的 club-management-update.timer 每 5 分鐘拉 GHCR 的 latest，
+  # 有新版就自己備份、migration、換容器（deploy/pi/update.sh）。舊 Azure VM 已刪除，
+  # 原本 SSH 進 VM 的 deploy job 一併拿掉。
