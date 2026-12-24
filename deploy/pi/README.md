@@ -1,16 +1,17 @@
 # 樹莓派部署
 
-Raspberry Pi 5（8 GB，Debian 12 arm64）。透過 WireGuard VPN 管理（`10.66.66.1`），
-對外只走 Cloudflare Tunnel，主機不開任何 port。
+Raspberry Pi 5（8 GB，Debian 12 arm64），由 Quee 提供。透過 WireGuard VPN 管理（`10.66.66.1`）。
+對外：Cloudflare（DNS 由 Scott 管理）把 `clubtools` 以 A 紀錄、橘色雲朵代理到固定 IP
+`220.135.38.52`，路由器把 80／443 轉到樹莓派。
 
 ```
-訪客 ──https──▶ Cloudflare ◀──tunnel── cloudflared ──▶ proxy(nginx) ─┬─▶ web  (Next.js :3000)
-                                                                    └─▶ api  (FastAPI :8001) ──▶ db (Postgres)
+訪客 ──https──▶ Cloudflare ──https──▶ 220.135.38.52:443 ─▶ proxy(nginx) ─┬─▶ web  (Next.js :3000)
+     （http 會被 proxy 的 :80 轉到 https）                                 └─▶ api  (FastAPI :8001) ──▶ db (Postgres)
 ```
 
 | 檔案 | 放到樹莓派的位置 |
 |---|---|
-| `docker-compose.yml`、`nginx.conf`、`update.sh`、`backup.sh` | `/srv/club-management/` |
+| `docker-compose.yml`、`nginx.conf`、`nginx-app.conf`、`update.sh`、`backup.sh`、`certbot-deploy-hook.sh` | `/srv/club-management/` |
 | `env.example` | 複製成 `/srv/club-management/.env` 填值 |
 | `systemd/*.service`、`systemd/*.timer` | `/etc/systemd/system/` |
 
@@ -56,31 +57,54 @@ sudo install -d -o developer -g developer -m 750 /mnt/hdd/backups/club-managemen
 sudo install -d -o developer -g developer -m 750 /srv/club-management
 cd /srv/club-management
 # 從 repo 複製 deploy/pi/ 的檔案過來（scp 或 git clone 後 cp）
-chmod 755 update.sh backup.sh
+chmod 755 update.sh backup.sh certbot-deploy-hook.sh
 cp env.example .env && chmod 600 .env    # 填值
 
 # 4. GHCR 登入（映像是 private；用只有 read:packages 的權杖）
 docker login ghcr.io -u <GitHub 帳號>    # 密碼貼權杖
 
-# 5. 第一次部署（先不開 tunnel，只在本機測）
+# 5. 憑證目錄與臨時憑證（nginx 的 443 要有憑證才能啟動，見下方「HTTPS 憑證」）
+sudo install -d -m 700 -o root -g root certs
+install -d -m 755 certbot-www
+sudo openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 3650 \
+  -subj "/CN=clubtools.toastmasters.org.tw" -addext "subjectAltName=DNS:clubtools.toastmasters.org.tw" \
+  -keyout certs/privkey.pem -out certs/fullchain.pem
+
+# 6. 第一次部署
 ./update.sh --force
 curl -I http://127.0.0.1:8080/login
 
-# 6. 排程
+# 7. 排程
 sudo cp systemd/club-management-*.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now club-management-update.timer club-management-backup.timer
 systemctl list-timers 'club-management-*'
 ```
 
-## Cloudflare Tunnel
+## HTTPS 憑證
 
-1. Cloudflare 後台 → Zero Trust → Networks → Tunnels → 建立 tunnel（cloudflared 類型），複製 token
-2. Public Hostname：`clubtools.toastmasters.org.tw` → Service `HTTP`，URL `proxy:80`
-3. `.env` 填 `CLOUDFLARE_TUNNEL_TOKEN`，打開 `COMPOSE_PROFILES=tunnel`
-4. `./update.sh --force`；`docker compose logs cloudflared` 看到 `Registered tunnel connection` 即連上
+Cloudflare 這個網域的 SSL 模式是 **Full**（2026-12 實測：自簽憑證可以通）：Cloudflare 用 https
+連樹莓派的 443，但不驗證憑證。所以 443 目前用的是**自簽憑證（10 年，到 2036-12）**，
+放在 `/srv/club-management/certs/`（root、700），由 compose 掛給 proxy。
 
-DNS 切換（舊 VM → tunnel）等本機測試都正常後再做。
+- http（:80）一律 301 轉到 `https://clubtools.toastmasters.org.tw`；Let's Encrypt 驗證路徑
+  `/.well-known/acme-challenge/` 例外。Cloudflare 若改成 Flexible（`X-Forwarded-Proto: https`）
+  就直接服務，不會無限轉址。
+- 主機的 `127.0.0.1:8080` 對到容器的 8080，不轉址，給 `update.sh` 健康檢查。
+
+**若 Cloudflare 改成 Full (strict)**，自簽憑證會變成 526，要換有效憑證，二選一：
+
+1. **Let's Encrypt**（主機已裝 certbot，`certbot.timer` 會自動續期）：
+   ```bash
+   sudo certbot certonly --webroot -w /srv/club-management/certbot-www \
+     -d clubtools.toastmasters.org.tw --agree-tos --register-unsafely-without-email \
+     --deploy-hook /srv/club-management/certbot-deploy-hook.sh
+   ```
+   2026-12 試過會失敗：Let's Encrypt 從國外驗證時被 Cloudflare 擋（403，請求沒到樹莓派），
+   要先請 Scott 讓 `clubtools.toastmasters.org.tw/.well-known/acme-challenge/*` 不受 WAF／國家限制。
+2. **Cloudflare Origin Certificate**（Scott 在 SSL/TLS → Origin Server 產生，最長 15 年）：
+   把憑證與私鑰放成 `certs/fullchain.pem`、`certs/privkey.pem`，
+   `docker compose exec -T proxy nginx -s reload`。
 
 ## 常用指令
 
@@ -88,7 +112,7 @@ DNS 切換（舊 VM → tunnel）等本機測試都正常後再做。
 cd /srv/club-management
 docker compose ps
 docker compose logs -f --tail 100 api web
-journalctl -u club-management-update -n 100     # 自動更新紀錄
+sudo journalctl -u club-management-update -n 100   # 自動更新紀錄
 cat .deploy-history                              # 換版紀錄
 ls -lh /mnt/hdd/backups/club-management/
 ```
