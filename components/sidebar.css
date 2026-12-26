@@ -2,7 +2,6 @@
    that each legacy .html page pasted independently. */
 .sidebar {
   width: 220px;
-  min-height: 100vh;
   background: #0f172a;
   display: flex;
   flex-direction: column;
@@ -23,7 +22,10 @@
 .sidebar-brand-name { font-size: 13px; font-weight: 700; color: #f8fafc; letter-spacing: 0.3px; line-height: 1.4; }
 .sidebar-brand-sub { font-size: 10px; color: #64748b; margin-top: 2px; }
 
-.sidebar-nav { padding: 12px 10px; flex: 1; }
+/* Brand and footer keep their size; on a short screen the menu scrolls, so the
+   footer (change password / log out) is never pushed below the bottom edge. */
+.sidebar-brand, .club-switcher, .sidebar-footer { flex-shrink: 0; }
+.sidebar-nav { padding: 12px 10px; flex: 1; min-height: 0; overflow-y: auto; }
 /* Club switcher (members of several clubs): a dark take on SearchableSelect. */
 .club-switcher { padding: 12px 10px 0; }
 .club-switcher .ss-wrap { display: block; min-width: 0; }
@@ -124,9 +126,8 @@
   .nav-item { justify-content: center; padding: 10px; }
   .club-switcher { display: none; }
   .sidebar-footer { padding: 10px 8px; }
-  .sidebar-user { padding: 6px; justify-content: center; }
-  .btn-logout-sidebar { display: none; }
-  .btn-changepw-sidebar { display: none; }
+  /* Too narrow for a row: stack avatar and the two buttons instead of hiding them. */
+  .sidebar-user { padding: 6px; justify-content: center; flex-direction: column; gap: 6px; }
   .main-area { margin-left: 64px; }
   .topbar { padding: 0 20px; }
   .content { padding: 20px; }
@@ -151,9 +152,7 @@
   .club-switcher { display: block; }
   .nav-item { justify-content: flex-start; padding: 9px 10px; }
   .sidebar-footer { padding: 14px 10px; }
-  .sidebar-user { padding: 8px 10px; justify-content: flex-start; }
-  .btn-logout-sidebar { display: flex; }
-  .btn-changepw-sidebar { display: flex; }
+  .sidebar-user { padding: 8px 10px; justify-content: flex-start; flex-direction: row; gap: 10px; }
   .sidebar.sidebar-open { transform: translateX(0); }
   .sidebar-toggle-tab {
     display: flex;
