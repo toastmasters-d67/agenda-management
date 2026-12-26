@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# compose 的 db 做 pg_dump，放在外接硬碟 /mnt/hdd/backups/club-management/，保留 14 天。
+# compose 的 db 做 pg_dump，放在外接硬碟 /mnt/hdd/backups/club-management/。
+# 目前不自動刪除舊備份，全部保留；硬碟空間要自己留意（df -h /mnt/hdd）。
 #   每天 03:30（台北）由 club-management-backup.timer 執行：./backup.sh
 #   update.sh 在 migration 前執行：./backup.sh pre-deploy
 #
@@ -17,5 +18,4 @@ STAMP=$(TZ=Asia/Taipei date +%Y%m%d-%H%M%S)
 OUT="$BACKUP_DIR/agenda-$LABEL-$STAMP.dump"
 docker compose exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$OUT.tmp"
 mv "$OUT.tmp" "$OUT"
-find "$BACKUP_DIR" -name 'agenda-*.dump' -mtime +14 -delete
 echo "$(TZ=Asia/Taipei date -Is) backup ok: $(basename "$OUT")"
