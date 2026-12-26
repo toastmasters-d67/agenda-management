@@ -1210,7 +1210,7 @@ Push 到 GitHub 的 **`master`** 分支，Vercel 自動部署到正式站；其�
 | PostgreSQL 16 | 容器 `db`，資料在外接硬碟 `/mnt/hdd/postgres_data` |
 | compose、`.env`、部署腳本 | `/srv/club-management/`（來源 `deploy/pi/`） |
 | 檔案 | Cloudflare R2 bucket `clubtools-files` |
-| 備份 | `/mnt/hdd/backups/club-management/`，每晚 03:30（台北）一次＋每次更新前一次，目前不自動刪除，全部保留 |
+| 備份 | `/mnt/hdd/backups/club-management/`，每晚 03:30（台北）一次＋每次更新前一次，保留 14 天 |
 
 ### CI/CD（`.github/workflows/ci-cd.yml`）
 
