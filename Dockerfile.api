@@ -10,7 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # (微軟正黑體 …) to Noto.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        libreoffice-writer-nogui fonts-noto-cjk fonts-noto-color-emoji fonts-liberation poppler-utils \
+        libreoffice-writer-nogui fonts-noto-cjk fonts-noto-color-emoji fonts-liberation fonts-crosextra-carlito poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 COPY deploy/fonts/99-agenda-fonts.conf /etc/fonts/conf.d/99-agenda-fonts.conf
 COPY requirements.txt ./

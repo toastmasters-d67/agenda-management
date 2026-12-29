@@ -74,7 +74,7 @@ export default function WordTemplateEditor({ source, fileName, club, onDone, onC
         const [{ default: PizZip }, { parseAsync, renderDocument }] = await Promise.all([import('pizzip'), import('docx-preview')]);
         const copy = new PizZip(source);
         copy.file(DOC, toXml(withAnchors(doc.current, ANCHOR)));
-        const options = { inWrapper: true, breakPages: true, ignoreLastRenderedPageBreak: true, experimental: true, useBase64URL: true };
+        const options = { inWrapper: true, breakPages: true, ignoreLastRenderedPageBreak: true, useBase64URL: true };
         const nodes = await renderDocument(await parseForPreview(parseAsync, copy.generate({ type: 'blob' }), options), options);
         if (gone || !host.current) return;
         host.current.replaceChildren(...nodes);

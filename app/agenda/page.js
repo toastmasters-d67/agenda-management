@@ -1161,7 +1161,7 @@ async function renderWordPreview() {
     if (seq !== wordPreviewSeq) return;
     const options = {
       inWrapper: true, breakPages: true, ignoreLastRenderedPageBreak: true,
-      experimental: true, useBase64URL: true,
+      useBase64URL: true,
     };
     // Draw into a detached node and swap, so the old pages stay up meanwhile.
     const next = document.createElement('div');
