@@ -108,7 +108,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # 兩個映像在同一個 job 裡一起貼上 <sha> 與 latest 標籤，
+  # 兩個映像在同一個 job 裡先貼 <sha>、再貼 latest（publish-latest.sh，不會讓舊版蓋掉新版），
   # 樹莓派看 latest 拉新版時，api 與 web 不會停在不同版本。
   publish-images:
     needs: build-image
@@ -120,6 +120,10 @@ jobs:
       IMAGE_TAG: ${{ github.sha }}
       REGISTRY: ghcr.io/toastmasters-d67
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           pattern: digests-api-*
@@ -144,9 +148,12 @@ jobs:
           for image in api web; do
             name="$REGISTRY/agenda-management-$image"
             refs=$(for d in "$image"/*; do printf '%s@sha256:%s ' "$name" "$(basename "$d")"; done)
-            docker buildx imagetools create -t "$name:$IMAGE_TAG" -t "$name:latest" $refs
+            docker buildx imagetools create -t "$name:$IMAGE_TAG" $refs
             docker buildx imagetools inspect "$name:$IMAGE_TAG"
           done
+
+      - name: Point latest at the newest published commit
+        run: bash .github/scripts/publish-latest.sh
 
   # 部署不在這裡：樹莓派的 club-management-update.timer 每 5 分鐘拉 GHCR 的 latest，
   # 有新版就自己備份、migration、換容器（deploy/pi/update.sh）。舊 Azure VM 已刪除，
