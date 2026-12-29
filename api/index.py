@@ -8250,7 +8250,7 @@ _SPEECH_SCHEMA = {
         "speakerBio": {"type": "string", "description": "講師現職與經歷，可換行及縮排"},
         "speakerBold": {"type": "boolean", "description": "工作坊講師／主持人姓名是否加粗，預設 false；只影響企業家版型的網頁、PDF、JPG"},
         "pathwayCode":    {"type": "string", "description": "學習路徑代碼，例如 PM、DL"},
-        "pathwayLevel":   {"type": "string", "description": "等級，例如 L3"},
+        "pathwayLevel":   {"type": "string", "description": "等級與專案編號，例如 L1P2；第 3 級選修是 L3P2 或 L3P3，Reflect on Your Path 是 L5P3"},
         "pathwayProject": {"type": "string", "description": "專案名稱（Pathways 目錄上的英文名稱）"},
     },
 }

@@ -17,9 +17,8 @@ import {
   pathwayPairs,
   pathwayList,
   CUSTOM_VALUE,
-  levelValue,
-  levelNumber,
-  requiredLevelOf,
+  suggestedLevel,
+  levelHint,
   projectName,
   pathwaySelect,
   levelSelect,
@@ -455,12 +454,14 @@ function renderSpeechForms() {
         <select class="${f.cls}" oninput="window.__idxSpeechPwSelect(${i},'${field}',this.value)"></select>
         <input type="text" class="${f.cls}-custom" style="display:none;margin-top:4px"
                oninput="window.__idxSpeechPwCustom(${i},'${field}',this.value)" placeholder="${f.placeholder}">
+        ${field === 'pathwayLevel' ? '<div class="sp-level-hint time-override-hint" hidden></div>' : ''}
       </div>`).join('')}
     </div>
   `).join('');
 
   speeches.forEach((sp, i) => {
     Object.keys(PW_FIELDS).forEach((field) => fillPwField(i, field));
+    refreshLevelHint(i);
     const lg = document.querySelector(`#speech-${i} .sp-lang`);
     if (lg) lg.value = sp.speechLang || 'en';
   });
@@ -502,8 +503,27 @@ function fillPwField(i, field) {
   if (document.activeElement !== box) box.value = custom ? speeches[i][field] : '';
 }
 
+function refreshLevelHint(i) {
+  const el = document.querySelector(`#speech-${i} .sp-level-hint`);
+  if (!el) return;
+  const sp = speeches[i];
+  el.textContent = levelHint(sp.pathwayCode, sp.pathwayLevel, sp.pathwayProject);
+  el.hidden = !el.textContent;
+}
+
 // Path and level filter the project list, so a change to either refills it.
 function afterPwChange(i, field) {
+  // A new path or project may settle the level and project number (L1P2).
+  if (field !== 'pathwayLevel') {
+    const sp = speeches[i];
+    const next = suggestedLevel(sp.pathwayCode, sp.pathwayLevel, sp.pathwayProject);
+    if (next != null) {
+      sp.pathwayLevel = next;
+      fillPwField(i, 'pathwayLevel');
+      fillPwField(i, 'pathwayProject');
+    }
+  }
+  refreshLevelHint(i);
   if (field !== 'pathwayProject') fillPwField(i, 'pathwayProject');
   updatePreview();
 }
@@ -543,15 +563,6 @@ function setSpeechPwSelect(i, field, value) {
   }
   if (box) box.style.display = 'none';
   sp[field] = value;
-  // Picking a required project with no level yet fills the level in for you.
-  if (field === 'pathwayProject' && value && !levelNumber(sp.pathwayLevel)) {
-    const l = requiredLevelOf(sp.pathwayCode, value);
-    if (l) {
-      sp.pathwayLevel = levelValue(l);
-      fillPwField(i, 'pathwayLevel');
-      fillPwField(i, 'pathwayProject');
-    }
-  }
   if (field === 'pathwayProject') applySuggestedDuration(i, prevProject);
   afterPwChange(i, field);
 }

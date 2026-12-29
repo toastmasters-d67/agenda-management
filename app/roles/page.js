@@ -7,7 +7,7 @@ import { MemberAC } from '@/lib/memberAutocomplete';
 import { MAX_EVAL_EVALUATORS } from '@/lib/agendaTemplates';
 import { ROLE_GROUP_DEFS, MEETING_ROLES, MEETING_META, clubCustomRoles } from '@/lib/meetingRoles';
 import { parseRolesSheet, resolveMemberName, isPersonField, META_IDS } from '@/lib/rolesSheet';
-import { loadPathways, CUSTOM_VALUE, pathwaySelect, levelSelect, projectSelect, suggestedDuration } from '@/lib/pathways';
+import { loadPathways, CUSTOM_VALUE, pathwaySelect, levelSelect, projectSelect, suggestedDuration, suggestedLevel, levelHint } from '@/lib/pathways';
 import Sidebar from '@/components/Sidebar';
 import './roles.css';
 import { withBase } from '@/lib/basePath';
@@ -646,6 +646,27 @@ function fillPathwaySelect(m, role) {
   if (document.activeElement !== box) box.value = custom ? raw : '';
 }
 
+// A new path or project may settle the level and project number (L1P2);
+// otherwise the level cell's tooltip says which numbers to pick from.
+function applySuggestedLevel(el) {
+  const sf = el.dataset.rid.match(/^speech(\d+)_(pwcode|pwlevel|project)$/);
+  const m = meetings.find((x) => String(x.id) === el.dataset.mid);
+  if (!sf || !m) return;
+  const get = (sub) => m.draft[`speech${sf[1]}_${sub}`] ?? '';
+  const levelEl = document.getElementById(`cell_${m.id}_speech${sf[1]}_pwlevel`);
+  if (!levelEl) return;
+  if (sf[2] !== 'pwlevel') {
+    const next = suggestedLevel(get('pwcode'), get('pwlevel'), get('project'));
+    if (next != null) {
+      onCellInput(levelEl, next);
+      fillPathwaySelect(m, roleById[`speech${sf[1]}_pwlevel`]);
+      fillPathwaySelect(m, roleById[`speech${sf[1]}_project`]);
+    }
+  }
+  const hint = levelHint(get('pwcode'), get('pwlevel'), get('project'));
+  if (hint) levelEl.title = hint;
+}
+
 // Changing the path or level re-filters that speech's project list.
 function refilterProject(el) {
   const sf = el.dataset.rid.match(/^speech(\d+)_(pwcode|pwlevel)$/);
@@ -664,11 +685,13 @@ function onPathwayInput(el) {
   }
   el.title = el.selectedOptions[0]?.textContent || '';
   refilterProject(el);
+  applySuggestedLevel(el);
 }
 
 function onPathwayCustom(box) {
   onCellInput(box);
   refilterProject(box);
+  applySuggestedLevel(box);
 }
 
 /** Called on every keystroke — must never rebuild the table (would drop focus). */
