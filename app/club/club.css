@@ -154,26 +154,6 @@ table.club-list td { padding: 14px 16px; vertical-align: middle; }
 .custom-roles { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
 .custom-role-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; align-items: center; }
 .custom-roles-empty { font-size: 12px; color: #94a3b8; }
-
-/* Word 匯出範本 */
-.word-tpl-status { font-size: 13px; color: #334155; margin-bottom: 6px; }
-.word-tpl-status a { margin-left: 8px; color: #2563eb; }
-.word-tpl-rule { font-size: 12px; color: #64748b; line-height: 1.6; margin: 2px 0 8px; }
-.word-tpl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.word-tpl-actions input[type=file] { width: auto; flex: 1 1 220px; padding: 6px; }
-.word-tpl-actions a.btn-mini-c { text-decoration: none; }
-.word-tpl-msg { font-size: 12px; margin-top: 6px; line-height: 1.5; }
-.word-tpl-msg .word-ok { color: #15803d; }
-.word-tpl-msg .word-warn { color: #b45309; }
-.word-tpl-msg .word-err { color: #b91c1c; }
-.word-help { margin-top: 10px; font-size: 12px; color: #475569; }
-.word-help summary { cursor: pointer; color: #004165; font-weight: 600; }
-.word-help p { margin: 8px 0; line-height: 1.6; }
-.word-help code { background: #f1f5f9; border-radius: 4px; padding: 0 4px; font-size: 11.5px; }
-.word-help-group { margin-top: 8px; }
-.word-help-group ul { margin: 4px 0 0; padding-left: 18px; columns: 2; column-gap: 16px; }
-.word-help-group li { margin-bottom: 2px; break-inside: avoid; }
-@media (max-width: 600px) { .word-help-group ul { columns: 1; } }
 .modal-field input:focus,
 .modal-field textarea:focus { outline: none; border-color: #004165; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 22px; }

@@ -6,7 +6,7 @@
 // (hero image, upcoming meetings, join graphic, QR codes).
 //
 // It isn't served by the app: the club uploads it as its own template
-// (分會設定 → Word 匯出範本), like any club-made .docx. Pictures are the bundled
+// (議程管理 → 議程版型), like any club-made .docx. Pictures are the bundled
 // Chill Hi High assets (public/media/ChillHiHigh); marks can't carry pictures,
 // so a club that changes its logo / QR / page-2 images rebuilds and re-uploads.
 //

@@ -8,7 +8,7 @@
 // (WORD_PICTURES): the meeting's theme image replaces it when downloaded.
 //
 // It isn't served by the app: the club uploads it as its own template
-// (分會設定 → Word 匯出範本), like any club-made .docx.
+// (議程管理 → 議程版型), like any club-made .docx.
 //
 //   node scripts/build-word-template-entrepreneur.mjs [en]
 //

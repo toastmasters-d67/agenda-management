@@ -1217,12 +1217,18 @@ def update_club(club_id: int, req: ClubRequest, user: dict = Depends(require_clu
     _social_scope(user, club_id)
     if not req.name.strip():
         raise HTTPException(status_code=400, detail="分會名稱不得為空")
-    settings_json = json.dumps(req.settings) if req.settings is not None else "{}"
     try:
         with get_db() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT settings FROM clubs WHERE id=%s", (club_id,))
+                cur.execute("SELECT settings FROM clubs WHERE id=%s FOR UPDATE", (club_id,))
                 before = parse_jsonb((cur.fetchone() or [None])[0])
+                # This is a full replace from a page that may have been open a
+                # while; the agenda templates have their own endpoint below, so
+                # whatever this request carries for them is ignored.
+                settings = {k: v for k, v in (req.settings or {}).items()
+                            if k not in AGENDA_TEMPLATE_SETTINGS}
+                settings.update({k: before[k] for k in AGENDA_TEMPLATE_SETTINGS if k in before})
+                settings_json = json.dumps(settings)
                 cur.execute(
                     "UPDATE clubs SET"
                     " name=%s, name_zh=%s, name_en=%s, charter_no=%s, founded_date=%s, fee=%s,"
@@ -1240,14 +1246,18 @@ def update_club(club_id: int, req: ClubRequest, user: dict = Depends(require_clu
                     raise HTTPException(status_code=404, detail="找不到此分會")
     except psycopg2.errors.UniqueViolation:
         raise HTTPException(status_code=400, detail="分會名稱已存在")
-    _drop_replaced_word_templates(club_id, before, req.settings or {})
     return {"ok": True}
 
 
-# The club's uploaded Word templates: Chinese and English meetings each have
-# their own. A club that uploaded one gets PDF / JPG in that layout too (see
-# /api/word-render); removing it puts PDF / JPG back on the web layout.
+# The club's agenda templates (lib/clubTemplates.js). The default one is the
+# club's template_key plus its uploaded Word files — Chinese and English
+# meetings each have their own; `agenda_templates` lists the extra named ones,
+# with one Word file each. A meeting whose template has a Word file gets PDF /
+# JPG in that layout too (see /api/word-render); removing it puts them back on
+# the web layout.
 WORD_TEMPLATE_KEYS = ("word_template_url", "word_template_url_en")
+AGENDA_TEMPLATE_SETTINGS = (*WORD_TEMPLATE_KEYS, "agenda_templates", "agenda_template_name")
+_AGENDA_TEMPLATES_MAX = 20
 
 
 def _delete_club_file(club_id: int, url: Optional[str]):
@@ -1262,11 +1272,109 @@ def _delete_club_file(club_id: int, url: Optional[str]):
         pass
 
 
+def _extra_agenda_templates(settings: Optional[dict]) -> list:
+    return [t for t in (settings or {}).get("agenda_templates") or []
+            if isinstance(t, dict) and t.get("id")]
+
+
+def _agenda_template_key(data: dict, club_key: Optional[str], settings: Optional[dict]) -> str:
+    """The web layout an agenda uses: its own template's, else the club default's
+    (clubForTemplate in lib/clubTemplates.js)."""
+    tid = (data or {}).get("templateId")
+    for t in _extra_agenda_templates(settings):
+        if tid and t["id"] == tid:
+            return t.get("template_key") or "standard"
+    return club_key or "standard"
+
+
 def _drop_replaced_word_templates(club_id: int, before: dict, after: dict):
-    for key in WORD_TEMPLATE_KEYS:
-        old = (before or {}).get(key)
-        if old and old != (after or {}).get(key):
+    """Delete the Word files `before` used and `after` no longer does."""
+    def files(settings):
+        urls = [(settings or {}).get(k) for k in WORD_TEMPLATE_KEYS]
+        urls += [t.get("word_template_url") for t in _extra_agenda_templates(settings)]
+        return [u for u in urls if u]
+    kept = set(files(after))
+    for old in dict.fromkeys(files(before)):
+        if old not in kept:
             _delete_club_file(club_id, old)
+
+
+class AgendaTemplateItem(BaseModel):
+    id: Optional[str] = None                     # extra templates; absent = a new one
+    name: str
+    template_key: str = "standard"
+    word_template_url: Optional[str] = None
+    word_template_url_en: Optional[str] = None   # the default template only
+
+
+class AgendaTemplatesRequest(BaseModel):
+    default: AgendaTemplateItem
+    templates: List[AgendaTemplateItem] = []
+
+
+@app.put("/api/clubs/{club_id}/agenda-templates")
+def save_agenda_templates(club_id: int, req: AgendaTemplatesRequest,
+                          user: dict = Depends(require_club_admin_or_above)):
+    """
+    Replace a club's agenda templates: the default one and the extra named
+    ones. Files are uploaded first (POST /api/upload/presign); the ones no
+    longer used are deleted. An extra template keeps its id, because agendas
+    refer to it; agendas on a removed one fall back to the default.
+    """
+    _social_scope(user, club_id)   # a club admin: their own club only
+    if len(req.templates) > _AGENDA_TEMPLATES_MAX:
+        raise HTTPException(status_code=400, detail=f"版型最多 {_AGENDA_TEMPLATES_MAX} 個")
+    names = set()
+    for t in [req.default, *req.templates]:
+        t.name = t.name.strip()
+        if not t.name:
+            raise HTTPException(status_code=400, detail="版型名稱不得為空")
+        if len(t.name) > 40:
+            raise HTTPException(status_code=400, detail="版型名稱最多 40 個字")
+        if t.name in names:
+            raise HTTPException(status_code=400, detail=f"版型名稱「{t.name}」重複了")
+        names.add(t.name)
+        if t.template_key not in _TEMPLATE_KEYS:
+            raise HTTPException(status_code=400, detail="網頁版型只能是 " + "、".join(_TEMPLATE_KEYS))
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT settings FROM clubs WHERE id=%s FOR UPDATE", (club_id,))
+            row = cur.fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="找不到此分會")
+            before = parse_jsonb(row[0])
+            current = {before.get(k) for k in WORD_TEMPLATE_KEYS}
+            current |= {t.get("word_template_url") for t in _extra_agenda_templates(before)}
+
+            def word(url):
+                # Already in use here, or a file uploaded under this club — not
+                # an address of the caller's choosing.
+                if not url or url in current:
+                    return url or None
+                key = _store_key(url) or ""
+                if not key.startswith(f"media/clubs/{club_id}/") or not key.lower().endswith(".docx"):
+                    raise HTTPException(status_code=400, detail="Word 範本必須是上傳到本分會的 .docx 檔")
+                return url
+
+            extras, seen = [], set()
+            for t in req.templates:
+                tid = t.id or ""
+                if not re.fullmatch(r"t[a-z0-9]{3,20}", tid) or tid in seen:
+                    tid = "t" + uuid.uuid4().hex[:10]
+                seen.add(tid)
+                extras.append({"id": tid, "name": t.name, "template_key": t.template_key,
+                               "word_template_url": word(t.word_template_url)})
+            managed = {
+                "agenda_template_name": req.default.name,
+                "word_template_url": word(req.default.word_template_url),
+                "word_template_url_en": word(req.default.word_template_url_en),
+                "agenda_templates": extras,
+            }
+            cur.execute("UPDATE clubs SET template_key=%s,"
+                        " settings=COALESCE(settings,'{}'::jsonb) || %s::jsonb WHERE id=%s",
+                        (req.default.template_key, json.dumps(managed), club_id))
+    _drop_replaced_word_templates(club_id, before, managed)
+    return {"ok": True, "templates": extras}
 
 
 @app.delete("/api/clubs/{club_id}")
@@ -6779,11 +6887,13 @@ def _club_role_context(club_id: int) -> dict:
             settings = parse_jsonb(row[1]) if row[1] else {}
             customs = _club_custom_roles(settings)
             custom_list = _club_custom_role_list(settings)
+            extra_templates = {t["id"]: t.get("template_key") or "standard"
+                               for t in _extra_agenda_templates(settings)}
             cur.execute("SELECT u.name_en, u.name_zh, u.level FROM club_memberships m"
                         " JOIN users u ON u.username = m.username WHERE m.club_id=%s", (club_id,))
             roster = cur.fetchall()
     return {"codes": codes, "template": tmpl, "roster": roster, "customs": customs,
-            "custom_list": custom_list}
+            "custom_list": custom_list, "extra_templates": extra_templates}
 
 
 def _club_custom_role_list(settings: dict) -> list:
@@ -6813,10 +6923,12 @@ def _apply_role_values(data: dict, values: dict, ctx: dict, overwrite: bool) -> 
     undoing someone's edit.
     """
     lang = "zh" if data.get("lang") == "zh" else "en"
+    # The agenda may use one of the club's extra templates (data.templateId).
+    template = (ctx.get("extra_templates") or {}).get(data.get("templateId") or "") or ctx["template"]
     out = {"applied": 0, "kept": [], "unmatched": [], "offTemplate": []}
     for rid, raw in values.items():
         allow = _ROLE_TEMPLATES.get(rid)
-        if allow and ctx["template"] not in allow and raw:
+        if allow and template not in allow and raw:
             out["offTemplate"].append(_role_label(rid))
         value = str(raw or "")
         if value and _sheet_is_person(rid):
@@ -8082,11 +8194,12 @@ def _theme_target(caller, agenda_id: int):
     with get_db() as conn:
         with conn.cursor() as cur:
             data, cid = _agenda_for(cur, agenda_id, caller)
-            cur.execute("SELECT template_key FROM clubs WHERE id=%s", (cid,))
-            tmpl = ((cur.fetchone() or [None])[0]) or "standard"
+            cur.execute("SELECT template_key, settings FROM clubs WHERE id=%s", (cid,))
+            key, settings = cur.fetchone() or (None, None)
+            tmpl = _agenda_template_key(data, key, parse_jsonb(settings) if settings else {})
     if tmpl not in _THEME_IMG_TEMPLATES:
         raise HTTPException(status_code=400,
-                            detail=f"這個分會的版型（{tmpl}）沒有每場的主題圖，只有 "
+                            detail=f"這份議程的版型（{tmpl}）沒有每場的主題圖，只有 "
                                    + "、".join(sorted(_THEME_IMG_TEMPLATES)) + " 版型會顯示")
     return data, cid
 

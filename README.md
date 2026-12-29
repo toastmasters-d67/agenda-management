@@ -234,23 +234,44 @@ EntrepreneurAgenda/
 
 ---
 
+## 一個分會多個議程版型
+
+「議程管理」（`/home`）右上角的「**議程版型**」按鈕（`club_admin` 以上；系統管理員要先選分會）集中管理分會的所有版型，例如一般例會、特別活動、演講比賽。每個版型有名稱、網頁版型（`standard`…，也決定編輯頁有哪些欄位）和 Word 範本。編輯議程時用表單最上面的「議程版型」下拉選單切換。
+
+- **資料**：預設版型就是原本的 `clubs.template_key` + `settings.word_template_url`／`word_template_url_en`（名稱在 `settings.agenda_template_name`）；其他版型在 `settings.agenda_templates`：`[{ id, name, template_key, word_template_url }]`。不需要 migration。其他版型只有一份 Word，中英文場都用它。
+- **議程用哪一個**：`agendas.data.templateId`；沒有這個鍵（舊議程）、空字串、或該版型已被刪除，都用預設版型。
+- **套用方式**：`lib/clubTemplates.js` 的 `clubForTemplate()` 把版型的設定疊到分會資料上，渲染、預覽、匯出都不必知道有多個版型。
+- **寫入**：只透過 `PUT /api/clubs/{id}/agenda-templates`；`PUT /api/clubs/{id}` 會保留資料庫裡的版型設定，不會被舊頁面蓋掉。不再使用的 Word 檔會一併刪除。
+- 角色安排頁顯示「畫面上這些例會的版型」會印出的角色（聯集）。
+- MCP 的 `set_word_template` 只改預設版型；`export_agenda` 會照該場議程選的版型輸出。
+
+### 線上編輯範本
+
+「議程版型」視窗裡，上傳 Word 後按「**線上編輯**」：左邊是文件預覽，點一段文字，在右邊把全部或反白的部分換成欄位（`{{標記}}`）；沒換的文字每場都一樣。表格列可以設成「依人數重複」（`{{#演講}}`…），也可以刪除列或段落、復原。
+
+- 只改 `word/document.xml`，而且只換有變動的文字，字型、底色、圖片都保留。編輯邏輯在 `lib/wordTemplateEdit.js`（有單元測試），畫面在 `components/WordTemplateEditor.js`。
+- 點擊對應段落的方法：預覽用的副本在每段開頭放一個書籤，docx-preview 會畫成帶 id 的元素；存出去的檔案沒有這些書籤。
+- 按「完成編輯」時跑和上傳一樣的檢查，標記寫壞會擋下來；要再按「議程版型」視窗的「儲存」才會上傳。
+- 圖片、文字方塊、頁首頁尾不能在這裡改，要回 Word 修改。
+
 ## Word 匯出與自訂 Word 範本
 
 議程頁「設定」選單的「下載 Word」會產生一份可在 Word 裡修改的議程，給版面與分會習慣不完全相符、需要下載後自行調整的情況。
 
-- **範本來源**：分會在「版型」設定的「Word 匯出範本」區上傳的 .docx，**中文場、英文場各一份**（`clubs.settings.word_template_url`／`word_template_url_en`，檔案放 R2，透過 `/api/image-proxy` 讀取）。下載 Word 依序用：該場語言的範本 → 中文場範本 → 內建的 `public/templates/agenda-default.docx`（仿標準版）。Word 範本屬於分會，不分議程版型。
+- **範本來源**：分會在「議程管理 › 議程版型」上傳的 .docx。預設版型**中文場、英文場各一份**（`clubs.settings.word_template_url`／`word_template_url_en`，檔案放 R2，透過 `/api/image-proxy` 讀取）。下載 Word 依序用：該場語言的範本 → 中文場範本 → 內建的 `public/templates/agenda-default.docx`（仿標準版）。**沒有中英切換的網頁版型**（`langToggle: false`：Chill Hi High、CHINA）語言是固定的，只上傳其中一格也會套用。
 - **移除範本**：「移除範本」按下並儲存後，設定清掉、R2 上的檔案也一併刪除（替換新範本時舊檔同樣刪除；只刪本分會目錄下的檔案）。MCP 用 `set_word_template` 的 `clear: true`。
 - **PDF／JPG 也跟著 Word 版型**：分會**有上傳該場語言的範本**時，議程頁的「下載 PDF／JPG」與 MCP 的 `export_agenda` 都改用 Word 版型——瀏覽器照「下載 Word」同一套程式填好 .docx，送到 `/api/word-render`，伺服器用 LibreOffice 排版成 PDF、poppler 切成每頁一張 JPG。沒有該語言的範本（例如只上傳中文場、這場是英文場）就照舊截網頁議程。設定選單的下載按鈕下方會寫出這次用的是哪一種。
 - **即時預覽也跟著 Word 版型**：同樣的條件（該場語言有上傳範本）下，議程頁右邊的預覽改成 Word 版型——每次改欄位（停 0.3 秒後）就用「下載 Word」同一套程式填好 .docx，交給 [`docx-preview`](https://www.npmjs.com/package/docx-preview) 在瀏覽器裡畫出來，不經過伺服器，所以每個網址都能用。它和 Word 很接近但不是 100% 一樣（分頁位置、字型、填滿頁面的高度可能有差），所以設定選單另有「精確預覽（與輸出相同）」：用 LibreOffice 排一次，就是「下載 Word」的預覽視窗（只有主機有轉檔程式時才出現）。設定選單的「預覽版型」可以切回網頁版型，選擇記在這台瀏覽器。網頁版型在 Word 模式下仍在畫面外照常排版，因為 Word 轉檔失敗時 PDF／JPG 會退回截它。
   - **只在 Docker 部署（樹莓派）**：`Dockerfile.api` 裝了 LibreOffice、思源黑體（Noto CJK）、Noto Color Emoji、Liberation（代替 Arial），映像約 740 MB。Vercel 沒有這些，`GET /api/word-render` 回 `available: false`，PDF／JPG 一律用網頁版型。
   - **字型**：Windows 的微軟正黑體、新細明體、標楷體不能放進伺服器（授權），`deploy/fonts/99-agenda-fonts.conf` 把它們對應到思源黑體／思源宋體。企業家與 Chill Hi High 的範本直接用 `Noto Sans CJK TC`，PDF 才會與 Word 一致；分會自己做的範本建議也用它。
   - **轉檔失敗**時退回網頁版型並告知原因，不讓下載整個失敗；同一時間只跑一個 LibreOffice（1 vCPU 的 VM），一份約 1 秒。
-- **標記**：範本裡寫 `{{例會主題}}`、`{{總主持人}}` 這類中文標記，下載時換成當次例會資料。完整清單在 `lib/wordExport.js` 的 `WORD_FIELDS` / `WORD_LOOPS`，分會設定視窗的「可用的標記」也是從這份清單產生。
+- **標記**：範本裡寫 `{{例會主題}}`、`{{總主持人}}` 這類中文標記，下載時換成當次例會資料。完整清單在 `lib/wordExport.js` 的 `WORD_FIELDS` / `WORD_LOOPS`，「議程版型」視窗的「可用的標記」也是從這份清單產生。
 - **重複的列**：`{{#演講}}`…`{{/演講}}`（還有 `講評員`、`講評員講評`、`多元單元`）的開頭與結尾放在表格同一列，該列依人數重複；清單是空的時整列消失。
-- **上傳檢查**：選檔當下在瀏覽器檢查。標記寫壞（例如迴圈沒關）會拒收並列出原因；系統不認得的標記只警告（下載時會是空白）。
+- **上傳檢查**：選檔當下在瀏覽器檢查。標記寫壞（例如迴圈沒關）會拒收並列出原因；系統不認得的標記只警告（下載時會是空白）；整份沒有任何標記也會警告（每場都會印出一樣的內容）。
 - **填入引擎**：[docxtemplater](https://docxtemplater.com/)（`docxtemplater` + `pizzip`），全在瀏覽器執行，後端不經手 Word 檔內容。
 - **改預設範本**：改 `scripts/build-word-template.mjs` 後執行 `node scripts/build-word-template.mjs`，重新產生 `public/templates/agenda-default.docx` 並一起 commit。
-- **企業家、Chill Hi High 分會的範本**：`scripts/build-word-template-entrepreneur.mjs`、`scripts/build-word-template-chillhihigh.mjs` 依各自版型產生 `scripts/word-templates/` 下的 .docx；企業家另有英文場版本（加參數 `en` → `entrepreneur-en.docx`，文字同網頁英文議程，用 `{{例會時間說明英文}}` 與學習路徑的 `{{英文名稱}}`，填滿高度 160 mm）。這些不由系統內建，是以分會自訂範本的方式上傳（分會設定 → Word 匯出範本）；改版後重新產生再上傳即可。範本裡的 Logo、QR、圖片是內建素材，分會換圖時也要重新產生。
+- **企業家、Chill Hi High 分會的範本**：`scripts/build-word-template-entrepreneur.mjs`、`scripts/build-word-template-chillhihigh.mjs` 依各自版型產生 `scripts/word-templates/` 下的 .docx；企業家另有英文場版本（加參數 `en` → `entrepreneur-en.docx`，文字同網頁英文議程，用 `{{例會時間說明英文}}` 與學習路徑的 `{{英文名稱}}`，填滿高度 160 mm）。這些不由系統內建，是以分會自訂範本的方式上傳（議程管理 → 議程版型）；改版後重新產生再上傳即可。範本裡的 Logo、QR、圖片是內建素材，分會換圖時也要重新產生。
+- **Prestige（名仕）的範本**：`scripts/word-templates/prestige.docx`，由該分會自己的 Word 議程改成標記而來，沒有產生器，要改直接用 Word 編輯。網頁版型請選「標準版」，編輯頁才有它用到的欄位。頁尾印每場的「公告」「上一場最佳」，沒填就不印。
 - **填滿頁面**：網頁議程會把表格拉到 A4 底部，Word 沒有這種功能。範本把議程表格的替代文字標題設為 `{{填滿:mm}}`，下載時（`lib/wordFit.js`）先依每列的字數、字級與欄寬估出它本來的高度，再把剩下的空間分給其他列（設為最小列高，文字多的列照樣長高），讓表格總高剛好是這個值；本來就超過的場次不動。估算的行高係數對 Word 校正過（Noto Sans CJK TC + Arial）。三個內建範本都有標：標準版 210 mm、企業家 148 mm、Chill Hi High 165 mm（第一頁；第二頁是主視覺與角色說明），由產生器呼叫共用的 `scripts/mark-fill-table.mjs` 寫進去，實測一般場次與滿場在 Word 裡都填到頁尾且不換頁。LibreOffice（VM 上的 PDF／JPG）每列本來就比 Word 高，所以留白會比 Word 多一些；4 篇演講、4 位講評員加長講題的極端場次，LibreOffice 會排到第二頁（這一場本來就沒有被拉高）。
 - **圖片標記**：在 Word 放一張佔位圖片，替代文字設為 `{{主題圖片}}`，下載時換成該次例會上傳的主題圖片（裁成佔位圖的比例）；沒有上傳就保留佔位圖。清單在 `lib/wordExport.js` 的 `WORD_PICTURES`。
 
@@ -1439,7 +1460,7 @@ DATABASE_URL=postgresql://user:pass@ep-xxx-pooler.../neondb?sslmode=require
 | `/roles` | `app/roles/page.js` | 角色安排，多場例會 × 角色矩陣，人選可下拉選取或自由輸入 | `club_admin`（寫入） |
 | `/social` | `app/social/page.js` | 社群發文，AI 產生文案／生圖、海報版型、各平台版本與規則檢查、發布；個人與分會共用 AI 金鑰也在這裡設定 | `club_admin`（寫入） |
 | `/member` | `app/member/page.js` | 會員管理，新增、編輯（含 Email）、批量匯入、審核、重設密碼、移除會員；system_admin 另可設定角色與所屬分會 | `club_admin`（寫入） |
-| `/club` | `app/club/page.js` | 分會管理：新增／刪除分會、品牌、版型設定、Word 範本、社群帳號（Meta App）設定 | `system_admin`；`club_admin` 只看到並編輯自己的分會，不能新增／刪除 |
+| `/club` | `app/club/page.js` | 分會管理：新增／刪除分會、品牌、版型設定、社群帳號（Meta App）設定 | `system_admin`；`club_admin` 只看到並編輯自己的分會，不能新增／刪除 |
 | `/machines` | `app/machines/page.js` | 機台管理：輸入名牌上的配對碼綁定會員、換綁、停用、解除綁定、刪除；顯示最後上線時間 | `club_admin` |
 | `/pathways` | `app/pathways/page.js` | Pathways 路徑管理：路徑、各級必修、專案中英名稱、選修清單 | `system_admin` |
 | `/change-password` | `app/change-password/page.js` | 修改密碼；admin 建立帳號後首次登入強制跳轉；沒有密碼的帳號在這裡設定第一組（不需舊密碼） | 任何登入用戶 |
@@ -1506,6 +1527,7 @@ DATABASE_URL=postgresql://user:pass@ep-xxx-pooler.../neondb?sslmode=require
 | GET    | `/api/clubs` | 取得分會列表（含品牌與 `template_key` 等欄位；**不需登入**，註冊表單只取 `id/name`） | 無 |
 | POST   | `/api/clubs` | 新增分會（可帶品牌欄位 + `template_key`） | `system_admin` |
 | PUT    | `/api/clubs/{id}` | 更新分會名稱與品牌 / 版型 | `club_admin` 以上（只能改自己的分會） |
+| PUT    | `/api/clubs/{id}/agenda-templates` | 儲存分會的所有議程版型（預設＋其他），含 Word 範本 | `club_admin` 以上（只能改自己的分會） |
 | DELETE | `/api/clubs/{id}` | 刪除分會 | `system_admin` |
 | GET    | `/api/pathways` | Pathways 目錄（路徑、各級必修、專案、選修清單） | 已登入 |
 | PUT    | `/api/pathways` | 整份取代 Pathways 目錄；專案改名時同步更新既有議程 | `system_admin` |

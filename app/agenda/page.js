@@ -29,6 +29,7 @@ import {
 } from '@/lib/pathways';
 import './agenda.css';
 import { withBase } from '@/lib/basePath';
+import { clubForTemplate, clubTemplates, findClubTemplate } from '@/lib/clubTemplates';
 import { WORD_DEFAULT_TEMPLATE, buildWordData, fillWordTemplate, wordTemplateErrors,
          wordLayoutUrl, wordDownloadUrl } from '@/lib/wordExport';
 import { printedSpeeches } from '@/lib/workshop';
@@ -1198,10 +1199,16 @@ function applyWordPreviewScale() {
 //  - system_admin: the club chosen in the agenda picker (selectedClubId)
 //  - everyone else: their own club from auth
 // Returns null when none resolved → templates fall back to built-in defaults.
-function getActiveClub() {
+function getClubRecord() {
   const cid = isSystemAdmin() ? selectedClubId : getClubId();
   if (cid == null) return null;
   return (allClubs || []).find((c) => c.id === cid) || null;
+}
+
+// That club as this agenda's 議程版型 presents it (lib/clubTemplates.js) — what
+// rendering and export use.
+function getActiveClub() {
+  return clubForTemplate(getClubRecord(), agendaTemplateId);
 }
 
 // Point the shared `images` logo/QR slots at the active club's R2 assets,
@@ -1284,6 +1291,7 @@ function applyTemplateFields(templateKey) {
 // ================================================================
 let currentAgendaId = null;
 let selectedClubId = null; // system_admin: which club this agenda belongs to
+let agendaTemplateId = ''; // which of the club's 議程版型 this agenda uses; '' = its default
 let allClubs = [];
 let pendingClubSwitch = null; // { newClubId } awaiting confirmation in clubTemplateSwitchModal
 
@@ -1304,12 +1312,14 @@ function collectSaveData() {
     durationSettings: { ...durationSettings },
     durationLabels: { ...durationLabels },
     lang,
+    templateId: agendaTemplateId,
     themeImgUrl: images.themeImg || null,
     varietySession: { ...varietySession },
   };
 }
 
 function applyAgendaData(d) {
+  setAgendaTemplate(d.templateId);
   const fields = [
     'meetingDate', 'meetingNo', 'meetingTheme',
     'timeRange', 'venueInfo', 'upcomingDates',
@@ -1890,7 +1900,7 @@ async function withWordLayout(viaWord, viaWeb, { quiet = false } = {}) {
   } catch (e) {
     const why = e && e.message ? e.message : String(e);
     console.warn('Word 版型轉檔失敗，改用網頁版型:', e);
-    if (!quiet) alert(`這個分會的 Word 版型轉檔失敗，這次改用網頁版型。\n原因：${why}`);
+    if (!quiet) alert(`這個 Word 版型轉檔失敗，這次改用網頁版型。\n原因：${why}`);
     return viaWeb();
   }
 }
@@ -1905,7 +1915,7 @@ function updateExportNote() {
   } else if (wordRenderAvailable === false) {
     el.textContent = 'PDF／JPG 使用網頁版型（這個網址不支援 Word 版型轉檔）';
   } else {
-    el.textContent = `PDF／JPG 使用分會的${lang === 'en' ? '英文場' : '中文場'} Word 版型`;
+    el.textContent = `PDF／JPG 使用「${findClubTemplate(getClubRecord(), agendaTemplateId).name}」的 Word 版型`;
   }
   updateExactPreviewItem();
 }
@@ -2138,6 +2148,7 @@ function clubFieldDefaults(club) {
 
 function applyDefaultState() {
   savedData = {}; // a new agenda carries nothing over
+  setAgendaTemplate('');
   const today = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   const fields = [
@@ -2404,6 +2415,7 @@ async function loadAgendaClubs() {
 // project reference cards on page 2, which nothing else uses), warn via
 // clubTemplateSwitchModal before swapping so already-typed template-specific
 // content doesn't silently vanish from view.
+// The new club starts on its default 議程版型.
 function onAgendaClubChange(v) {
   const newClubId = v ? parseInt(v) : null;
   const oldClub = getActiveClub();
@@ -2448,16 +2460,38 @@ function confirmClubTemplateSwitch() {
   commitClubSwitch(newClubId);
 }
 
-function commitClubSwitch(newClubId) {
-  // Carry the new club's time/venue defaults over, but only into fields that
-  // are blank or still hold the previous club's default — never clobber what
-  // the user typed.
+// Run a change of club or template and carry the new time/venue defaults over,
+// but only into fields that are blank or still hold the previous default —
+// never clobber what the user typed.
+function withNewFieldDefaults(change) {
   const oldDef = clubFieldDefaults(getActiveClub());
-  selectedClubId = newClubId;
+  change();
   const newDef = clubFieldDefaults(getActiveClub());
   [['timeRange', 'timeRange'], ['venueInfo', 'venue']].forEach(([id, k]) => {
     const el = document.getElementById(id);
     if (el && (!el.value.trim() || el.value === oldDef[k])) el.value = newDef[k];
+  });
+}
+
+/** Use the club's template `id` (its default if there is no such one) and show it in the picker. */
+function setAgendaTemplate(id) {
+  const club = getClubRecord();
+  agendaTemplateId = findClubTemplate(club, id).id;
+  const sel = document.getElementById('agendaTemplateSelect');
+  if (!sel) return;
+  sel.replaceChildren(...clubTemplates(club).map((t) => new Option(t.name, t.id)));
+  sel.value = agendaTemplateId;
+}
+
+function onAgendaTemplateChange(id) {
+  withNewFieldDefaults(() => setAgendaTemplate(id));
+  updatePreview();
+}
+
+function commitClubSwitch(newClubId) {
+  withNewFieldDefaults(() => {
+    selectedClubId = newClubId;
+    setAgendaTemplate('');
   });
   _updateClubPickerHint();
   setSaveStatus('unsaved');
@@ -2666,6 +2700,11 @@ export default function AgendaIndexPage() {
 
             <div className="form-header">
               <h1>議程表產生器</h1>
+            </div>
+
+            <div className="form-row">
+              <label htmlFor="agendaTemplateSelect">議程版型 Template</label>
+              <select id="agendaTemplateSelect" onChange={(e) => onAgendaTemplateChange(e.target.value)}></select>
             </div>
 
             <details open data-tmpl="standard entrepreneur" style={{ display: 'none' }}>
