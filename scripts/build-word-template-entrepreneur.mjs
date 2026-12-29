@@ -38,6 +38,7 @@ const OUT = path.join(root, `scripts/word-templates/entrepreneur${EN ? '-en' : '
 const T = EN ? {
   founded: 'Founded Since:', fee: 'Fee', date: 'Date',
   schedule: '{{例會時間說明英文}}{{^例會時間說明英文}}Meeting on every 1st (中文) and 3rd (English) Tuesday evening{{/例會時間說明英文}}',
+  upcoming: 'Upcoming Meetings',
   themeLabel: 'Meeting  Theme:', meetingNo: 'Meeting No.{{例會次數}}',
   missionTitle: '— Mission of Toastmasters Club —',
   missionText: '"We provide a supportive and positive learning experience in which members are empowered to develop communication and leadership skills, resulting in greater self-confidence and personal growth."',
@@ -57,6 +58,7 @@ const T = EN ? {
 } : {
   founded: '成立日期:', fee: '入場費', date: '時間',
   schedule: '{{例會時間說明}}{{^例會時間說明}}會議日期為每月第 1 個星期二 (中文) / 第 3 個星期二 (English){{/例會時間說明}}',
+  upcoming: '之後例會日期',
   themeLabel: '會議主題：', meetingNo: '第 {{例會次數}} 次例會',
   missionTitle: '——— 演講會宗旨 ———',
   missionText: '訓練溝通及領導能力，強調終身學習。參加國際演講協會是增進溝通技巧的最佳方法，除了大幅增加公開演講的自信外，在這裡所學到的領導技巧，更是您邁向成功之路的必備基石。',
@@ -179,6 +181,8 @@ const header = new Table({
         metaCell([
           meta(`${T.date} : {{例會日期}} ｜ {{時間}}`, { bold: true }),
           meta(T.schedule),
+          // Own paragraphs for the marks: the whole line disappears when blank.
+          meta('{{#之後例會日期}}'), meta(`${T.upcoming} : {{之後例會日期}}`), meta('{{/之後例會日期}}'),
           meta('{{地點}}'),
         ], HEAD_W.names),
         cell([para(run(''))], HEAD_W.img, { merge: VerticalMergeType.CONTINUE, borders: RULE }),

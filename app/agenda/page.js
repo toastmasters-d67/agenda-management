@@ -17,9 +17,8 @@ import {
   pathwayPairs,
   pathwayList,
   CUSTOM_VALUE,
-  levelValue,
-  levelNumber,
-  requiredLevelOf,
+  suggestedLevel,
+  levelHint,
   projectName,
   pathwaySelect,
   levelSelect,
@@ -126,6 +125,7 @@ const TRANSLATIONS = {
     foundedSince: 'Founded Since',
     fee: 'Fee',
     varietySession: 'Variety Session',
+    upcomingDates: 'Upcoming Meetings',
     meetingSchedule: 'Meeting on every 1st (中文) and 3rd (English) Tuesday evening',
   },
   zh: {
@@ -169,6 +169,7 @@ const TRANSLATIONS = {
     foundedSince: '成立日期',
     fee: '入場費',
     varietySession: '多元單元',
+    upcomingDates: '之後例會日期',
     meetingSchedule: '會議日期為每月第 1 個星期二 (中文) / 第 3 個星期二 (English)',
   },
 };
@@ -433,6 +434,9 @@ function renderSpeechForms() {
         <input type="text" class="member-ac" value="${sp.speaker}" oninput="window.__idxUpdateSpeech(${i},'speaker',this.value)" placeholder="e.g. John Smith, TM">
       </div>
       <div class="form-row">
+        <label><input type="checkbox" class="sp-speaker-bold" style="width:auto" ${sp.speakerBold === true ? 'checked' : ''} onchange="window.__idxUpdateSpeech(${i},'speakerBold',this.checked)"> 工作坊講師／主持人姓名加粗（企業家版型的網頁、PDF、JPG）</label>
+      </div>
+      <div class="form-row">
         <label>時長 Duration</label>
         <input type="text" class="sp-duration" value="${sp.duration}" oninput="window.__idxUpdateSpeech(${i},'duration',this.value)" placeholder="5'-7'">
         ${durationHintHtml(sp)}
@@ -450,12 +454,14 @@ function renderSpeechForms() {
         <select class="${f.cls}" oninput="window.__idxSpeechPwSelect(${i},'${field}',this.value)"></select>
         <input type="text" class="${f.cls}-custom" style="display:none;margin-top:4px"
                oninput="window.__idxSpeechPwCustom(${i},'${field}',this.value)" placeholder="${f.placeholder}">
+        ${field === 'pathwayLevel' ? '<div class="sp-level-hint time-override-hint" hidden></div>' : ''}
       </div>`).join('')}
     </div>
   `).join('');
 
   speeches.forEach((sp, i) => {
     Object.keys(PW_FIELDS).forEach((field) => fillPwField(i, field));
+    refreshLevelHint(i);
     const lg = document.querySelector(`#speech-${i} .sp-lang`);
     if (lg) lg.value = sp.speechLang || 'en';
   });
@@ -497,8 +503,27 @@ function fillPwField(i, field) {
   if (document.activeElement !== box) box.value = custom ? speeches[i][field] : '';
 }
 
+function refreshLevelHint(i) {
+  const el = document.querySelector(`#speech-${i} .sp-level-hint`);
+  if (!el) return;
+  const sp = speeches[i];
+  el.textContent = levelHint(sp.pathwayCode, sp.pathwayLevel, sp.pathwayProject);
+  el.hidden = !el.textContent;
+}
+
 // Path and level filter the project list, so a change to either refills it.
 function afterPwChange(i, field) {
+  // A new path or project may settle the level and project number (L1P2).
+  if (field !== 'pathwayLevel') {
+    const sp = speeches[i];
+    const next = suggestedLevel(sp.pathwayCode, sp.pathwayLevel, sp.pathwayProject);
+    if (next != null) {
+      sp.pathwayLevel = next;
+      fillPwField(i, 'pathwayLevel');
+      fillPwField(i, 'pathwayProject');
+    }
+  }
+  refreshLevelHint(i);
   if (field !== 'pathwayProject') fillPwField(i, 'pathwayProject');
   updatePreview();
 }
@@ -538,15 +563,6 @@ function setSpeechPwSelect(i, field, value) {
   }
   if (box) box.style.display = 'none';
   sp[field] = value;
-  // Picking a required project with no level yet fills the level in for you.
-  if (field === 'pathwayProject' && value && !levelNumber(sp.pathwayLevel)) {
-    const l = requiredLevelOf(sp.pathwayCode, value);
-    if (l) {
-      sp.pathwayLevel = levelValue(l);
-      fillPwField(i, 'pathwayLevel');
-      fillPwField(i, 'pathwayProject');
-    }
-  }
   if (field === 'pathwayProject') applySuggestedDuration(i, prevProject);
   afterPwChange(i, field);
 }
@@ -923,6 +939,7 @@ function collectData() {
     meetingTheme: val('meetingTheme'),
     timeRange: val('timeRange'),
     venueInfo: val('venueInfo'),
+    upcomingDates: val('upcomingDates'),
     receptionHost: val('receptionHost'),
     callingToOrder: val('callingToOrder'),
     welcomeTME: val('welcomeTME'),
@@ -1295,7 +1312,7 @@ function collectSaveData() {
 function applyAgendaData(d) {
   const fields = [
     'meetingDate', 'meetingNo', 'meetingTheme',
-    'timeRange', 'venueInfo',
+    'timeRange', 'venueInfo', 'upcomingDates',
     'receptionHost', 'callingToOrder', 'welcomeTME', 'tme', 'timer', 'ahCounter',
     'tableTopicsMaster', 'generalEvaluator', 'langEvaluator',
     'awardsPresenter', 'sharingFeedback',
@@ -2124,7 +2141,7 @@ function applyDefaultState() {
   const today = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   const fields = [
-    'meetingNo', 'meetingTheme',
+    'meetingNo', 'meetingTheme', 'upcomingDates',
     'receptionHost', 'callingToOrder', 'welcomeTME', 'tme', 'timer', 'ahCounter',
     'tableTopicsMaster', 'generalEvaluator', 'langEvaluator',
     'awardsPresenter', 'sharingFeedback',
@@ -2669,6 +2686,10 @@ export default function AgendaIndexPage() {
                 <div className="form-row">
                   <label>會議日期</label>
                   <input type="date" id="meetingDate" />
+                </div>
+                <div className="form-row" data-tmpl="entrepreneur" style={{ display: 'none' }}>
+                  <label>之後例會日期 Upcoming Meetings（空白則不印）</label>
+                  <input type="text" id="upcomingDates" placeholder="1/19 (二)、2/2 (二)" />
                 </div>
                 <div className="form-row" data-tmpl="standard entrepreneur china" style={{ display: 'none' }}>
                   <label>會議編號 Meeting No.</label>

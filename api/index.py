@@ -6299,10 +6299,11 @@ _AGENDA_TEXT_FIELDS = {
     "meetingDate": "例會日期，YYYY-MM-DD",
     "timeRange":   "例會時間，例如 19:10 ~ 21:00",
     "venueInfo":   "地點，可多行",
+    "upcomingDates": "之後的例會日期，例如 1/19 (二)、2/2 (二)；空白則不印（企業家版型的議程會印出）",
     **{m["key"]: _catalog_desc(m) for m in _ROLE_CATALOG["meta"]},
     **{r["key"]: _catalog_desc(r) for r in _ROLE_CATALOG["roles"] if r.get("kind") != "variety"},
 }
-_SPEECH_KEYS = ("speaker", "title", "duration", "speechLang", "sessionType", "sessionLabel", "introduction", "speakerBio",
+_SPEECH_KEYS = ("speaker", "title", "duration", "speechLang", "sessionType", "sessionLabel", "introduction", "speakerBio", "speakerBold",
                 "pathwayCode", "pathwayLevel", "pathwayProject")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -6440,6 +6441,11 @@ def _apply_agenda_fields(data: dict, fields: dict) -> list:
                     if sk in _SPEECH_KEYS and sv is not None:
                         if sk == "sessionType" and sv not in ("speech", "workshop"):
                             raise HTTPException(status_code=400, detail="sessionType 只能是 speech 或 workshop")
+                        if sk == "speakerBold":
+                            if not isinstance(sv, bool):
+                                raise HTTPException(status_code=400, detail="speakerBold 只能是 true 或 false")
+                            merged[i][sk] = sv
+                            continue
                         merged[i][sk] = str(sv)
             data["speeches"] = merged
         elif k in ("evaluators", "evalEvaluators"):
@@ -8242,8 +8248,9 @@ _SPEECH_SCHEMA = {
         "sessionLabel": {"type": "string", "description": "工作坊單元名稱，例如調酒工作坊"},
         "introduction": {"type": "string", "description": "工作坊題目下方的引言"},
         "speakerBio": {"type": "string", "description": "講師現職與經歷，可換行及縮排"},
+        "speakerBold": {"type": "boolean", "description": "工作坊講師／主持人姓名是否加粗，預設 false；只影響企業家版型的網頁、PDF、JPG"},
         "pathwayCode":    {"type": "string", "description": "學習路徑代碼，例如 PM、DL"},
-        "pathwayLevel":   {"type": "string", "description": "等級，例如 L3"},
+        "pathwayLevel":   {"type": "string", "description": "等級與專案編號，例如 L1P2；第 3 級選修是 L3P2 或 L3P3，Reflect on Your Path 是 L5P3"},
         "pathwayProject": {"type": "string", "description": "專案名稱（Pathways 目錄上的英文名稱）"},
     },
 }

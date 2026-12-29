@@ -41,3 +41,44 @@ test('trailing blank speech slots are not printed; inner blanks and an empty ske
   assert.deepEqual(printedSpeeches([a, workshop]), [a, workshop]);
   assert.deepEqual(printedSpeeches(undefined), []);
 });
+
+// The title cell is `white-space: pre-wrap` and vertically centred, so any
+// stray <br>, newline or indentation prints as a blank line and pushes the text up.
+const dataUrl = (js) => `data:text/javascript;base64,${Buffer.from(js).toString('base64')}`;
+const lib = (name) => readFile(new URL(`../lib/${name}.js`, import.meta.url), 'utf8');
+const { AGENDA_TEMPLATES } = await import(dataUrl((await lib('agendaTemplates'))
+  .replace("'./basePath'", `'${dataUrl(await lib('basePath'))}'`)
+  .replace("'./workshop'", `'${dataUrl(source)}'`)));
+function renderWorkshop(speech, extra) {
+  return AGENDA_TEMPLATES.entrepreneur.render(
+    { speeches: [{ sessionType: 'workshop', duration: '15', ...speech }], evaluators: [], evalEvaluators: [], ...extra },
+    {},
+    {
+      t: (k) => k, esc: (v) => String(v ?? ''), calcTimes: () => times, displayMember: (v) => v || '',
+      buildSpeechAgendaLine: () => '', formatDate: (v) => v, varietySession: {}, durationLabels: {},
+      PATHWAYS: [], PATHWAYS_ZH: [], images: {}, lang: 'zh',
+    },
+  );
+}
+const workshopTitleCell = (speech) => renderWorkshop(speech).match(/<td class="agenda-cell workshop-title">([\s\S]*?)<\/td>/)[1];
+test('entrepreneur workshop title prints no blank lines for a missing title or introduction', () => {
+  assert.equal(workshopTitleCell({ sessionLabel: '新會員入會儀式' }), '<strong>— 新會員入會儀式 —</strong>');
+  assert.equal(workshopTitleCell({ sessionLabel: '工作坊', title: '講題' }), '<strong>— 工作坊 —<br>講題</strong>');
+  assert.equal(
+    workshopTitleCell({ sessionLabel: '調酒工作坊', title: 'A\nB', introduction: 'C\nD' }),
+    '<strong>— 調酒工作坊 —<br>A<br>B</strong><p class="workshop-intro">C<br>D</p>',
+  );
+});
+test('entrepreneur workshop host is regular weight unless speakerBold is set', () => {
+  const cell = (extra) => renderWorkshop({ sessionLabel: '新會員入會儀式', speaker: 'Host', ...extra }).match(/<td class="taker-cell workshop-bio">([\s\S]*?)<\/td>/)[1];
+  assert.equal(cell({}).trim(), 'Host');
+  assert.equal(cell({ speakerBold: false }).trim(), 'Host');
+  assert.equal(cell({ speakerBold: true }).trim(), '<strong>Host</strong>');
+});
+test('entrepreneur prints the upcoming meeting dates under the schedule line only when filled', () => {
+  const html = renderWorkshop({}, { upcomingDates: ' 1/19 (二)、2/2 (二) ' });
+  assert.match(html, /meetingSchedule<\/div>\s*<div class="hmr-text hmr-upcoming"[^>]*>upcomingDates : 1\/19 \(二\)、2\/2 \(二\)<\/div>/);
+  for (const upcomingDates of [undefined, '', '  ']) {
+    assert.ok(!renderWorkshop({}, { upcomingDates }).includes('hmr-upcoming'));
+  }
+});
