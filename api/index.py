@@ -8637,10 +8637,13 @@ def _tool_retire_machine(caller, args):
     if status == "retired":
         return _tool_text(f"機台 #{mid}（{serial}）已經除役了", is_error=True)
     if args.get("confirm_serial") != serial:
-        return _tool_text(f"還沒有除役。即將除役機台 #{mid}：{name or '未命名'}（序號 {serial}）。"
-                          "憑證會全部撤銷，同一台裝置不能再註冊，而且無法復原。"
-                          f"請先取得使用者明確同意，再帶 confirm_serial: \"{serial}\" 呼叫一次。",
-                          {"needsConfirmation": True, "machineId": mid, "serial": serial, "name": name or ""})
+        # In the structured result too: some clients (Claude Code) show the
+        # model only that, and this warning must reach it.
+        message = (f"還沒有除役。即將除役機台 #{mid}：{name or '未命名'}（序號 {serial}）。"
+                   "憑證會全部撤銷，同一台裝置不能再註冊，而且無法復原。"
+                   f"請先取得使用者明確同意，再帶 confirm_serial: \"{serial}\" 呼叫一次。")
+        return _tool_text(message, {"needsConfirmation": True, "message": message,
+                                    "machineId": mid, "serial": serial, "name": name or ""})
     out = _device_lifecycle(str(mid), "retire", DeviceLifecycleRequest(
         reason=args["reason"], description=args.get("description")), caller)
     return _tool_text(f"已除役機台 #{mid}（{serial}）", {**out, "credentialsRevoked": True})

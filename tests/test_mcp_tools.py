@@ -496,6 +496,7 @@ def test_machine_reasons_and_retiring(index, env):
         for extra in ({}, {"confirm_serial": "wrong"}):
             asked = call(index, "retire_machine", who, {**args, **extra})
             assert asked["structuredContent"]["needsConfirmation"] and row()["status"] == "pending"
+            assert "無法復原" in asked["structuredContent"]["message"]
         done = call(index, "retire_machine", who, {**args, "confirm_serial": serial})
         assert done["structuredContent"]["status"] == "RETIRED" and row()["status"] == "retired"
         assert call(index, "retire_machine", who, {**args, "confirm_serial": serial})["isError"]
