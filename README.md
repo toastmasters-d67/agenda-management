@@ -243,7 +243,7 @@ EntrepreneurAgenda/
 - **套用方式**：`lib/clubTemplates.js` 的 `clubForTemplate()` 把版型的設定疊到分會資料上，渲染、預覽、匯出都不必知道有多個版型。
 - **寫入**：只透過 `PUT /api/clubs/{id}/agenda-templates`；`PUT /api/clubs/{id}` 會保留資料庫裡的版型設定，不會被舊頁面蓋掉。不再使用的 Word 檔會一併刪除。
 - 角色安排頁顯示「畫面上這些例會的版型」會印出的角色（聯集）。
-- MCP 的 `set_word_template` 只改預設版型；`export_agenda` 會照該場議程選的版型輸出。
+- MCP：`list_agenda_templates`／`save_agenda_template`／`delete_agenda_template` 管理版型，`create_agenda`／`update_agenda` 用 `template`（名稱或 id）選版型；預設版型的 Word 範本用 `set_word_template`；`export_agenda` 會照該場議程選的版型輸出。
 
 ### 線上編輯範本
 
@@ -990,10 +990,13 @@ https://<你的網域>/api/mcp
 | `update_club` | `clubs:write` | 修改分會欄位與版型設定，只改有給的；`settings` 給 `null` 刪除。**分會管理員以上，分會管理員只能改自己的分會**（與 `PUT /api/clubs/{id}` 同規則） |
 | `create_club` | `clubs:write` | 建立分會。限系統管理員 |
 | `set_club_image` | `clubs:write` | 更換 Logo、各 QR code、第二頁圖片。分會管理員以上，分會管理員只能改自己的分會 |
-| `set_word_template` | `clubs:write` | 上傳分會的 Word 議程範本（`file`／`file_url`／`file_base64`），伺服器檢查 `{{標記}}` 與迴圈是否成對，壞的拒收；`lang` 選中文場／英文場；`clear: true` 改回預設。目前的範本網址在 `get_club` 的 `settings.word_template_url(_en)`。分會管理員以上，分會管理員只能改自己的分會 |
+| `list_agenda_templates` | `posts:read` | 分會的議程版型（預設＋另外建立的），含 id、網頁版型與 Word 範本網址 |
+| `save_agenda_template` / `delete_agenda_template` | `clubs:write` | 新增、修改（只改有給的）、刪除議程版型，與網頁「議程版型」同一個函式（`save_agenda_templates`）。Word 範本先過檢查才上傳。預設版型不能刪。分會管理員以上 |
+| `set_word_template` | `clubs:write` | 上傳預設版型的 Word 議程範本（`file`／`file_url`／`file_base64`），伺服器檢查 `{{標記}}` 與迴圈是否成對，壞的拒收；`lang` 選中文場／英文場；`clear: true` 改回預設。目前的範本網址在 `get_club` 的 `settings.word_template_url(_en)`。分會管理員以上，分會管理員只能改自己的分會 |
 | `set_custom_roles` | `clubs:write` | 整份取代分會自訂角色；帶原 `id` 才會保留已排的人。分會管理員以上，分會管理員只能改自己的分會 |
 | `list_machines` | `posts:read` | 電子名牌機台與綁定的會員。分會管理員以上 |
-| `pair_machine` / `update_machine` | `clubs:write` | 用配對碼綁定名牌；改名、換綁、解除綁定、停用。分會管理員以上 |
+| `pair_machine` / `update_machine` | `clubs:write` | 用配對碼綁定名牌；改名、換綁、解除綁定、停用／恢復（可帶 `reason`、`description`）。分會管理員以上 |
+| `retire_machine` | `clubs:write` | 永久除役名牌。第一次呼叫只回傳要除役的機台，帶 `confirm_serial`（序號）才會執行。分會管理員以上 |
 | `delete_post` | `posts:write` | 從系統刪除一則貼文（草稿或已發布的都可以），與網頁的刪除相同。只刪系統紀錄，已發到社群平台上的貼文不受影響——本系統不管理發布之後的社群貼文 |
 
 - **所有 scope 都公開宣告**（`scopes_supported` 與 401 挑戰都列出），所以客戶端會一起請求；但同意畫面上 `publish` 預設**不勾**，並標示「公開且無法收回」，要使用者自己勾。客戶端沒指定 scope 時給 `posts:read posts:write agendas:write ai:generate`。

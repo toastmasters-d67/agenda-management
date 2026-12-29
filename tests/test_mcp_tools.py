@@ -413,3 +413,96 @@ def test_word_render_says_unavailable_without_libreoffice(index, env, monkeypatc
     with pytest.raises(index.HTTPException) as e:
         index.word_render(index.WordRenderRequest(docx=_docx("x")), user=env["officer"])
     assert e.value.status_code == 503
+
+
+def test_agenda_templates_through_mcp(index, env, monkeypatch):
+    fake = _FakeR2Deletes()
+    monkeypatch.setattr(index, "_r2", lambda: fake)
+    monkeypatch.setattr(index, "R2_PUBLIC_URL", "https://r2.example")
+    who = env["officer"]
+
+    def templates():
+        return call(index, "list_agenda_templates", who, {})["structuredContent"]["templates"]
+
+    assert [(t["id"], t["isDefault"]) for t in templates()] == [("default", True)]
+    call(index, "set_word_template", who, {"club_id": env["cid"], "file_base64": _docx("{{總主持人}}")})
+    default_url = templates()[0]["word_template_url"]
+
+    bad = call(index, "save_agenda_template", who, {"name": "演講比賽", "file_base64": _docx("{{總主持人")})
+    assert bad["isError"] and len(templates()) == 1
+    made = call(index, "save_agenda_template", who, {"name": "演講比賽", "file_base64": _docx("{{總主持人}}")})
+    t = made["structuredContent"]["template"]
+    # A refused save leaves no file behind.
+    stored = set(fake.objects)
+    with pytest.raises(index.HTTPException):
+        call(index, "save_agenda_template", who, {"name": "演講比賽", "file_base64": _docx("{{總主持人}}")})
+    assert set(fake.objects) - stored == set(fake.deleted)
+
+    # An agenda picks it by name; an unknown name lists what there is.
+    made = call(index, "create_agenda", who, {"fields": {"meetingDate": "2026-12-08"}, "template": "演講比賽"})
+    aid = made["structuredContent"]["agendaId"]
+    assert "演講比賽" in made["content"][0]["text"]
+    tid = lambda: call(index, "get_agenda", who, {"agenda_id": aid})["structuredContent"]["data"]["templateId"]
+    assert tid() == t["id"]
+    with pytest.raises(index.HTTPException) as e:
+        call(index, "update_agenda", who, {"agenda_id": aid, "template": "沒有這個"})
+    assert "演講比賽" in e.value.detail
+    assert not call(index, "update_agenda", who, {"agenda_id": aid, "template": "default"})["isError"]
+    assert tid() == ""
+    call(index, "update_agenda", who, {"agenda_id": aid, "template": t["id"]})
+
+    # Renaming keeps the id and the file; the default's Word file is untouched throughout.
+    call(index, "save_agenda_template", who, {"template": "演講比賽", "name": "聯合例會", "template_key": "china"})
+    now = templates()
+    assert now[1] == {**t, "name": "聯合例會", "template_key": "china", "isDefault": False}
+    assert now[0]["word_template_url"] == default_url
+    assert call(index, "save_agenda_template", who, {"template": "default", "clear_word": True})["isError"]
+
+    assert call(index, "delete_agenda_template", who, {"template": "default"})["isError"]
+    gone = call(index, "delete_agenda_template", who, {"template": "聯合例會"})
+    assert gone["structuredContent"]["agendasAffected"] == 1
+    assert [x["word_template_url"] for x in templates()] == [default_url]
+    assert t["word_template_url"].split("https://r2.example/")[1] in fake.deleted
+
+    member = {**who, "role": "club_member"}
+    assert not call(index, "list_agenda_templates", member, {})["isError"]
+    for name, args in (("save_agenda_template", {"name": "x"}), ("delete_agenda_template", {"template": "x"})):
+        with pytest.raises(index.HTTPException) as e:
+            call(index, name, member, args)
+        assert e.value.status_code == 403
+    with pytest.raises(index.HTTPException):
+        call(index, "save_agenda_template", who, {"club_id": env["cid"] + 999, "name": "x"})
+
+
+def test_machine_reasons_and_retiring(index, env):
+    serial = f"MCP-{uuid.uuid4().hex[:8]}"
+    with index.get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO machines (serial, club_id) VALUES (%s, %s) RETURNING id", (serial, env["cid"]))
+            mid = cur.fetchone()[0]
+    who = env["officer"]
+    row = lambda: call(index, "list_machines", who, {})["structuredContent"]["machines"][0]
+    try:
+        call(index, "update_machine", who, {"machine_id": mid, "status": "disabled", "reason": "DEVICE_LOST",
+                                            "description": "忘在會場"})
+        assert (row()["status"], row()["statusReason"], row()["statusNote"]) == ("disabled", "DEVICE_LOST", "忘在會場")
+        with pytest.raises(index.HTTPException) as e:
+            call(index, "update_machine", who, {"machine_id": mid, "status": "active", "reason": "found it"})
+        assert e.value.status_code == 400
+        call(index, "update_machine", who, {"machine_id": mid, "status": "active"})
+        assert row()["statusReason"] == "ADMIN_ACTION"
+
+        args = {"machine_id": mid, "reason": "DAMAGED"}
+        for extra in ({}, {"confirm_serial": "wrong"}):
+            asked = call(index, "retire_machine", who, {**args, **extra})
+            assert asked["structuredContent"]["needsConfirmation"] and row()["status"] == "pending"
+        done = call(index, "retire_machine", who, {**args, "confirm_serial": serial})
+        assert done["structuredContent"]["status"] == "RETIRED" and row()["status"] == "retired"
+        assert call(index, "retire_machine", who, {**args, "confirm_serial": serial})["isError"]
+        with pytest.raises(index.HTTPException) as e:
+            call(index, "retire_machine", {**who, "role": "club_member"}, args)
+        assert e.value.status_code == 403
+    finally:
+        with index.get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM machines WHERE id=%s", (mid,))

@@ -1901,6 +1901,9 @@ def _normalize_machine_code(code: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", code or "").upper()
 
 
+_MACHINE_REASON = r"^[A-Z][A-Z0-9_]{0,49}$"      # DEVICE_LOST, DAMAGED, …
+
+
 class MachineRegisterRequest(BaseModel):
     serial: str
 
@@ -1923,6 +1926,8 @@ class MachineUpdateRequest(BaseModel):
     unbind:   bool = False
     status:   Optional[str] = None     # 'active' | 'disabled'
     club_id:  Optional[int] = None     # system_admin only; moving clubs drops the binding
+    reason:      Optional[str] = Field(None, pattern=_MACHINE_REASON)   # why `status` changes
+    description: Optional[str] = Field(None, max_length=500)
 
 
 @app.post("/api/machines/register")
@@ -2226,7 +2231,7 @@ def update_machine(machine_id: int, req: MachineUpdateRequest,
             if (new_status == "disabled") != (status == "disabled"):
                 _change_lifecycle(cur, machine_id,
                                   "suspend" if new_status == "disabled" else "reactivate",
-                                  "ADMIN_ACTION", None, user["username"])
+                                  req.reason or "ADMIN_ACTION", req.description, user["username"])
             else:
                 cur.execute("UPDATE machines SET status=%s WHERE id=%s", (new_status, machine_id))
     return {"ok": True, "status": new_status}
@@ -2282,7 +2287,7 @@ class DeviceLoginRequest(BaseModel):
 
 
 class DeviceLifecycleRequest(BaseModel):
-    reason:      str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,49}$")
+    reason:      str = Field(pattern=_MACHINE_REASON)
     description: Optional[str] = Field(None, max_length=500)
 
 
@@ -7303,6 +7308,15 @@ def _agenda_summary(agenda_id: int, data: dict) -> str:
             f"｜演講 {'、'.join(sp) or '無'}")
 
 
+def _choose_agenda_template(cur, cid: int, data: dict, ref) -> str:
+    """Point an agenda at one of its club's templates, by name or id. Returns its name."""
+    cur.execute("SELECT template_key, settings FROM clubs WHERE id=%s", (cid,))
+    row = cur.fetchone() or (None, None)
+    t = _find_agenda_template(_agenda_templates(row[0], parse_jsonb(row[1])), ref)
+    data["templateId"] = t["id"]
+    return t["name"]
+
+
 def _tool_get_agenda(caller, args):
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -7349,6 +7363,11 @@ def _tool_create_agenda(caller, args):
     }
     if prev.get("lang"):
         data["lang"] = prev["lang"]
+    template = None
+    if args.get("template") is not None:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                template = _choose_agenda_template(cur, cid, data, args["template"])
     before = _speech_projects(data)
     _apply_agenda_fields(data, fields)
     _trim_slots(data, args)
@@ -7363,6 +7382,8 @@ def _tool_create_agenda(caller, args):
                 " VALUES (%s, %s::jsonb, %s, %s) RETURNING id",
                 (caller["username"], json.dumps(data), data["meetingDate"], cid))
             new_id = cur.fetchone()[0]
+    if template:
+        notes = [f"議程版型：{template}"] + notes
     return _tool_text("\n".join([f"已建立{_agenda_summary(new_id, data)}"] + notes),
                       {"agendaId": new_id, "clubId": cid})
 
@@ -7373,11 +7394,16 @@ def _tool_update_agenda(caller, args):
     with get_db() as conn:
         with conn.cursor() as cur:
             data, cid = _agenda_for(cur, aid, caller)
+            template = (_choose_agenda_template(cur, cid, data, args["template"])
+                        if args.get("template") is not None else None)
     before = _speech_projects(data)
     touched = _apply_agenda_fields(data, args.get("fields") or {}) + _trim_slots(data, args)
     notes = _import_sheet_roles(caller, cid, data, overwrite=bool(args.get("overwrite_roles"))) \
         if args.get("import_roles") else []
     _fill_suggested_durations(data, before, _explicit_durations(args.get("fields") or {}))
+    if template:
+        touched.append("templateId")
+        notes = [f"議程版型：{template}"] + notes
     if not touched and not args.get("import_roles"):
         return _tool_text("沒有要修改的欄位", is_error=True)
 
@@ -8194,6 +8220,118 @@ def _tool_set_word_template(caller, args):
                       "（網頁或 export_agenda）都會用這個版型。", {"clubId": cid, "lang": lang, "url": url})
 
 
+# ---- the club's agenda templates (議程版型) ----
+# Everything is written through save_agenda_templates, the web dialog's own
+# endpoint, so names, limits and file clean-up follow one set of rules.
+
+def _agenda_templates(club_key: Optional[str], settings: Optional[dict]) -> list:
+    """Every template of a club, the default (id '') first — clubTemplates in lib/clubTemplates.js."""
+    st = settings or {}
+    return [{"id": "", "name": st.get("agenda_template_name") or "預設版型",
+             "template_key": club_key or "standard",
+             "word_template_url": st.get("word_template_url"),
+             "word_template_url_en": st.get("word_template_url_en")},
+            *_extra_agenda_templates(st)]
+
+
+def _find_agenda_template(templates: list, ref) -> dict:
+    ref = str(ref).strip()
+    if ref.lower() == "default":
+        ref = ""
+    for key in ("id", "name"):
+        for t in templates:
+            if t[key] == ref:
+                return t
+    raise HTTPException(status_code=400, detail=f"找不到版型「{ref}」，這個分會有："
+                                                + "、".join(t["name"] for t in templates))
+
+
+def _load_agenda_templates(caller: dict, args: dict) -> tuple:
+    """(club id, its templates) for the club the call names."""
+    cid = _social_scope(caller, args.get("club_id"))
+    if cid is None:
+        raise HTTPException(status_code=400, detail="系統管理員請指定 club_id（用 list_clubs 查）")
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT template_key, settings FROM clubs WHERE id=%s", (cid,))
+            row = cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="找不到此分會")
+    return cid, _agenda_templates(row[0], parse_jsonb(row[1]))
+
+
+def _store_agenda_templates(caller: dict, cid: int, templates: list):
+    save_agenda_templates(cid, AgendaTemplatesRequest(default=templates[0], templates=templates[1:]), caller)
+
+
+def _tool_list_agenda_templates(caller, args):
+    cid, templates = _load_agenda_templates(caller, args)
+    lines = [f"{t['name']}（id：{t['id'] or 'default'}{'，預設' if not t['id'] else ''}）｜網頁版型 {t['template_key']}｜"
+             + ("有 Word 範本" if t.get("word_template_url") or t.get("word_template_url_en") else "沒有 Word 範本")
+             for t in templates]
+    return _tool_text("\n".join(lines), {"clubId": cid, "templates": [
+        {**t, "id": t["id"] or "default", "isDefault": not t["id"]} for t in templates]})
+
+
+def _tool_save_agenda_template(caller, args):
+    _officer_only(caller)
+    cid, templates = _load_agenda_templates(caller, args)
+    has_file = any(args.get(k) for k in ("file", "file_url", "file_base64"))
+    if args.get("template") is not None:
+        t = _find_agenda_template(templates, args["template"])
+        if not t["id"] and (has_file or args.get("clear_word")):
+            return _tool_text("預設版型的 Word 範本分中文場與英文場，請用 set_word_template 設定", is_error=True)
+    else:
+        if not str(args.get("name") or "").strip():
+            return _tool_text("新增版型請給 name；要改現有的版型請給 template（名稱或 id）", is_error=True)
+        t = {"id": "t" + uuid.uuid4().hex[:10], "name": "", "template_key": templates[0]["template_key"],
+             "word_template_url": None}
+        templates.append(t)
+    if args.get("name") is not None:
+        t["name"] = str(args["name"])
+    if args.get("template_key") is not None:
+        t["template_key"] = str(args["template_key"])
+    if args.get("clear_word"):
+        t["word_template_url"] = None
+    uploaded = None
+    if has_file:
+        raw = _file_from_args(args)
+        errors = check_word_template(raw)
+        if errors:
+            return _tool_text("範本有錯，沒有存入：\n" + "\n".join(errors), {"errors": errors}, is_error=True)
+        key = f"media/clubs/{cid}/{uuid.uuid4().hex}.docx"
+        try:
+            _store_put(key, raw, _DOCX_TYPE)
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=502, detail="範本上傳雲端失敗，請稍後再試")
+        uploaded = t["word_template_url"] = _store_url(key)
+    try:
+        _store_agenda_templates(caller, cid, templates)
+    except Exception:
+        _delete_club_file(cid, uploaded)      # refused: don't leave the file behind
+        raise
+    name = t["name"].strip()
+    return _tool_text(f"已儲存版型「{name}」。建立或修改議程時用 template 指定它。",
+                      {"clubId": cid, "template": {**t, "name": name, "id": t["id"] or "default"}})
+
+
+def _tool_delete_agenda_template(caller, args):
+    _officer_only(caller)
+    cid, templates = _load_agenda_templates(caller, args)
+    t = _find_agenda_template(templates, args["template"])
+    if not t["id"]:
+        return _tool_text("預設版型不能刪除", is_error=True)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM agendas WHERE club_id=%s AND data->>'templateId'=%s", (cid, t["id"]))
+            used = cur.fetchone()[0]
+    _store_agenda_templates(caller, cid, [x for x in templates if x is not t])
+    return _tool_text(f"已刪除版型「{t['name']}」" + (f"，原本使用它的 {used} 份議程改用預設版型" if used else ""),
+                      {"clubId": cid, "deleted": t["id"], "agendasAffected": used})
+
+
 # ---- the club's own meeting roles (clubs.settings.custom_roles) ----
 
 def _tool_set_custom_roles(caller, args):
@@ -8461,6 +8599,7 @@ def _tool_list_machines(caller, args):
     lines = [f"#{m['id']} {m['name'] or m['serial']}｜{m['status']}｜"
              f"{(m['nameZh'] or m['nameEn'] or m['username']) if m['username'] else '未綁定'}"
              f"{'' if m['bindingValid'] or not m['username'] else '（已不在分會，名牌不顯示）'}"
+             f"{'｜原因 ' + m['statusReason'] if m['status'] in ('disabled', 'retired') and m['statusReason'] else ''}"
              for m in rows]
     return _tool_text("\n".join(lines) or "這個分會還沒有機台", {"machines": rows})
 
@@ -8473,8 +8612,43 @@ def _tool_pair_machine(caller, args):
     return _tool_text("已配對，名牌下次更新時會顯示該會員", out)
 
 
+def _check_machine_reason(args):
+    if args.get("reason") is not None and not re.fullmatch(_MACHINE_REASON, str(args["reason"])):
+        raise HTTPException(status_code=400, detail="reason 要是大寫英文代碼，例如 DEVICE_LOST")
+    if len(str(args.get("description") or "")) > 500:
+        raise HTTPException(status_code=400, detail="description 最多 500 字")
+
+
+def _tool_retire_machine(caller, args):
+    """
+    Two steps, because it cannot be undone: without confirm_serial it only
+    says what would be retired; the serial has to come back to go ahead.
+    """
+    _officer_only(caller)
+    if not args.get("reason"):
+        raise HTTPException(status_code=400, detail="請給 reason，例如 DEVICE_REPLACED、DAMAGED、DECOMMISSIONED")
+    _check_machine_reason(args)
+    mid = int(args["machine_id"])
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            _load_machine_for(cur, mid, caller)
+            cur.execute("SELECT serial, name, status FROM machines WHERE id=%s", (mid,))
+            serial, name, status = cur.fetchone()
+    if status == "retired":
+        return _tool_text(f"機台 #{mid}（{serial}）已經除役了", is_error=True)
+    if args.get("confirm_serial") != serial:
+        return _tool_text(f"還沒有除役。即將除役機台 #{mid}：{name or '未命名'}（序號 {serial}）。"
+                          "憑證會全部撤銷，同一台裝置不能再註冊，而且無法復原。"
+                          f"請先取得使用者明確同意，再帶 confirm_serial: \"{serial}\" 呼叫一次。",
+                          {"needsConfirmation": True, "machineId": mid, "serial": serial, "name": name or ""})
+    out = _device_lifecycle(str(mid), "retire", DeviceLifecycleRequest(
+        reason=args["reason"], description=args.get("description")), caller)
+    return _tool_text(f"已除役機台 #{mid}（{serial}）", {**out, "credentialsRevoked": True})
+
+
 def _tool_update_machine(caller, args):
     _officer_only(caller)
+    _check_machine_reason(args)
     fields = {k: v for k, v in args.items() if k in MachineUpdateRequest.model_fields}
     out = update_machine(int(args["machine_id"]), MachineUpdateRequest(**fields), caller)
     return _tool_text(f"已更新機台 #{args['machine_id']}（狀態：{out['status']}）", out)
@@ -8645,6 +8819,7 @@ def _tool_delete_agenda(caller, args):
 # ------------------------------------------------------------------ catalogue
 # Spelled out because a system admin's omitted club_id silently means "every
 # club", and a model that does not know that reads the mix as one club.
+_AGENDA_TEMPLATE_DOC = "這場用的議程版型，名稱或 id（用 list_agenda_templates 查）；不給就是預設版型或維持原本的"
 _CLUB_ID_DOC = ("分會 id，從 list_clubs 取得。一般使用者可省略（固定是自己的分會）；"
                 "系統管理員省略時會混合所有分會的資料，請務必指定")
 
@@ -8869,6 +9044,7 @@ MCP_TOOLS = [
         "inputSchema": {"type": "object", "properties": {
             "club_id": {"type": "integer", "description": _CLUB_ID_DOC},
             "fields": _AGENDA_FIELDS_SCHEMA,
+            "template": {"type": "string", "description": _AGENDA_TEMPLATE_DOC},
             "import_roles": {"type": "boolean", "description": "從角色試算表帶入這一天的角色"},
             "overwrite_roles": {"type": "boolean",
                                 "description": "試算表與 fields 衝突時以試算表為準（預設保留 fields）"},
@@ -8889,6 +9065,7 @@ MCP_TOOLS = [
         "inputSchema": {"type": "object", "properties": {
             "agenda_id": {"type": "integer"},
             "fields": _AGENDA_FIELDS_SCHEMA,
+            "template": {"type": "string", "description": _AGENDA_TEMPLATE_DOC},
             "import_roles": {"type": "boolean", "description": "從角色試算表帶入這一天的角色"},
             "overwrite_roles": {"type": "boolean", "description": "試算表的值覆蓋已填的角色"},
             "speech_count": {"type": "integer", "description": "把演講篇數設為這個數字（多的刪掉）"},
@@ -9363,8 +9540,53 @@ MCP_TOOLS = [
     },
     # ---- club configuration added after the first MCP release ----
     {
+        "name": "list_agenda_templates", "scope": "posts:read", "title": "列出議程版型",
+        "description": "分會的議程版型：預設版型，以及特別活動、演講比賽這類另外建立的。建立或修改議程時用 template 指定。",
+        "inputSchema": {"type": "object", "properties": {
+            "club_id": {"type": "integer", "description": _CLUB_ID_DOC},
+        }, "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": False},
+        "handler": _tool_list_agenda_templates,
+    },
+    {
+        "name": "save_agenda_template", "scope": "clubs:write", "title": "新增或修改議程版型",
+        "description": "新增一個議程版型（給 name），或修改現有的（給 template，只改有給的欄位）。"
+                       "Word（.docx）範本用 file、file_url 或 file_base64 給，這種版型不分中英文場，只有一份；"
+                       "標記寫壞會被拒收。預設版型只能在這裡改名稱與網頁版型，它的 Word 範本用 set_word_template。"
+                       "分會管理員以上；分會管理員只能改自己的分會。",
+        "inputSchema": {"type": "object", "properties": {
+            "club_id": {"type": "integer", "description": _CLUB_ID_DOC},
+            "template": {"type": "string", "description": "要修改的版型，名稱或 id（預設版型是 default）；不給就是新增"},
+            "name": {"type": "string", "description": "版型名稱，最多 40 字，同一分會不能重複"},
+            "template_key": {"type": "string", "enum": list(_TEMPLATE_KEYS),
+                             "description": "網頁版型；新增時不給就跟預設版型相同"},
+            "file": {"type": "object", "description": "範本檔案（支援檔案參數的客戶端使用）",
+                     "properties": {"download_url": {"type": "string"}, "file_id": {"type": "string"}}},
+            "file_url": {"type": "string"},
+            "file_base64": {"type": "string"},
+            "clear_word": {"type": "boolean", "description": "true = 移除這個版型的 Word 範本"},
+        }, "additionalProperties": False},
+        "_meta": {"openai/fileParams": ["file"]},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True,
+                        "idempotentHint": False, "openWorldHint": True},
+        "handler": _tool_save_agenda_template,
+    },
+    {
+        "name": "delete_agenda_template", "scope": "clubs:write", "title": "刪除議程版型",
+        "description": "刪除一個另外建立的議程版型和它的 Word 範本（無法復原，刪除前請先跟使用者確認）。"
+                       "使用它的議程會改用預設版型。預設版型不能刪。分會管理員以上。",
+        "inputSchema": {"type": "object", "properties": {
+            "club_id": {"type": "integer", "description": _CLUB_ID_DOC},
+            "template": {"type": "string", "description": "版型名稱或 id"},
+        }, "required": ["template"], "additionalProperties": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True,
+                        "idempotentHint": False, "openWorldHint": False},
+        "handler": _tool_delete_agenda_template,
+    },
+    {
         "name": "set_word_template", "scope": "clubs:write", "title": "設定 Word 匯出範本",
-        "description": "上傳分會自己的 Word（.docx）範本（中文場、英文場各一份，lang 指定），之後該場次下載 Word、"
+        "description": "上傳預設版型的 Word（.docx）範本（中文場、英文場各一份，lang 指定；其他版型用 save_agenda_template），之後該場次下載 Word、"
                        "PDF、JPG 都用這個版型；clear=true 移除範本，PDF／JPG 回到網頁版型。"
                        "給 file（檔案）、file_url 或 file_base64 其中一個。標記寫壞（{{ 沒關、迴圈沒收尾）會被拒收。"
                        "可用的標記見網頁「分會管理 → Word 匯出範本 → 可用的標記」；"
@@ -9426,17 +9648,35 @@ MCP_TOOLS = [
     },
     {
         "name": "update_machine", "scope": "clubs:write", "title": "修改電子名牌",
-        "description": "改機台名稱、換綁另一位會員、解除綁定（unbind=true，會讓名牌的權杖失效）或停用／啟用。限分會管理員以上。",
+        "description": "改機台名稱、換綁另一位會員、解除綁定（unbind=true，會讓名牌的權杖失效）或停用／恢復（請一併給 reason）。限分會管理員以上。",
         "inputSchema": {"type": "object", "properties": {
             "machine_id": {"type": "integer"},
             "name": {"type": "string"},
             "username": {"type": "string", "description": "換綁到這位會員"},
             "unbind": {"type": "boolean"},
             "status": {"type": "string", "enum": ["active", "disabled"]},
+            "reason": {"type": "string", "description": "停用或恢復的原因代碼。停用：DEVICE_LOST、SECURITY_RISK、ADMIN_ACTION；"
+                                                        "恢復：DEVICE_RECOVERED、SECURITY_CLEARED、ADMIN_ACTION（預設）"},
+            "description": {"type": "string", "description": "停用或恢復的補充說明"},
         }, "required": ["machine_id"], "additionalProperties": False},
         "annotations": {"readOnlyHint": False, "destructiveHint": True,
                         "idempotentHint": True, "openWorldHint": False},
         "handler": _tool_update_machine,
+    },
+    {
+        "name": "retire_machine", "scope": "clubs:write", "title": "除役電子名牌",
+        "description": "永久除役一台電子名牌：撤銷全部憑證，同一台裝置不能再註冊，無法復原。"
+                       "第一次呼叫不要給 confirm_serial，只會回傳即將除役的機台；給使用者看過、取得明確同意後，"
+                       "再帶上回傳的序號呼叫一次。只是暫時不用請用 update_machine 停用。限分會管理員以上。",
+        "inputSchema": {"type": "object", "properties": {
+            "machine_id": {"type": "integer"},
+            "reason": {"type": "string", "description": "DEVICE_REPLACED、DAMAGED 或 DECOMMISSIONED"},
+            "description": {"type": "string", "description": "補充說明"},
+            "confirm_serial": {"type": "string", "description": "使用者同意後，填這台的序號"},
+        }, "required": ["machine_id", "reason"], "additionalProperties": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True,
+                        "idempotentHint": False, "openWorldHint": False},
+        "handler": _tool_retire_machine,
     },
 ]
 
@@ -9453,7 +9693,7 @@ _TOOL_MIN_ROLE = {
     **{n: "club_member" for n in (
         "whoami", "switch_club", "list_clubs", "get_club", "list_members", "list_meetings",
         "get_meeting", "get_agenda", "export_agenda", "get_agenda_export", "get_roles",
-        "list_posts", "get_post", "get_post_prefs", "list_post_templates")},
+        "list_posts", "get_post", "get_post_prefs", "list_post_templates", "list_agenda_templates")},
     "create_club": "system_admin",
 }
 # What the help page says about each tool. The `description` in MCP_TOOLS is
@@ -9503,15 +9743,20 @@ _TOOL_SUMMARY = {
     "upload_post_template": "上傳設計好的 PPTX 海報模板。",
     "update_post_template": "改海報模板的名稱、風格或啟用狀態。",
     "delete_post_template": "刪除分會上傳的海報模板。",
-    "set_word_template": "上傳或移除分會的 Word 議程範本（中文場、英文場各一份）；有範本時 PDF、JPG 也用它的版型。",
+    "set_word_template": "上傳或移除預設版型的 Word 議程範本（中文場、英文場各一份）；有範本時 PDF、JPG 也用它的版型。",
     "set_custom_roles": "設定分會自己的角色（角色目錄以外的）。",
     "list_machines": "列出分會的電子名牌與綁定的會員。",
     "pair_machine": "用名牌上的配對碼把名牌綁到一位會員。",
-    "update_machine": "改名牌名稱、換綁、解除綁定或停用。",
+    "update_machine": "改名牌名稱、換綁、解除綁定、停用或恢復。",
+    "retire_machine": "永久除役一台名牌，會先請你確認。無法復原。",
+    "list_agenda_templates": "列出分會的議程版型。",
+    "save_agenda_template": "新增議程版型，或修改名稱、網頁版型與 Word 範本。",
+    "delete_agenda_template": "刪除另外建立的議程版型，使用它的議程改回預設版型。",
 }
 _TOOL_GROUPS = (
     ("身分", ("whoami", "switch_club")),
     ("分會", ("list_clubs", "get_club", "update_club", "create_club", "set_club_image",
+              "list_agenda_templates", "save_agenda_template", "delete_agenda_template",
               "set_word_template", "set_custom_roles")),
     ("議程", ("list_meetings", "get_meeting", "get_agenda", "create_agenda", "update_agenda",
               "delete_agenda", "export_agenda", "get_agenda_export", "set_agenda_theme_image",
@@ -9524,7 +9769,7 @@ _TOOL_GROUPS = (
                   "list_post_templates", "upload_post_template", "update_post_template",
                   "delete_post_template", "download_post_template", "set_post_poster_photo",
                   "make_post_poster")),
-    ("電子名牌", ("list_machines", "pair_machine", "update_machine")),
+    ("電子名牌", ("list_machines", "pair_machine", "update_machine", "retire_machine")),
 )
 
 
