@@ -23,3 +23,9 @@ def test_speaker_bold_is_stored_as_a_boolean():
     assert data["speeches"][0]["speakerBold"] is False
     with pytest.raises(HTTPException):
         _apply_agenda_fields(data, {"speeches": [{"speakerBold": "false"}]})
+
+
+def test_upcoming_dates_is_an_agenda_text_field():
+    data = {}
+    assert _apply_agenda_fields(data, {"upcomingDates": "1/19、2/2"}) == ["upcomingDates"]
+    assert data["upcomingDates"] == "1/19、2/2"

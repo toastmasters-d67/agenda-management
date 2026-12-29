@@ -6299,6 +6299,7 @@ _AGENDA_TEXT_FIELDS = {
     "meetingDate": "例會日期，YYYY-MM-DD",
     "timeRange":   "例會時間，例如 19:10 ~ 21:00",
     "venueInfo":   "地點，可多行",
+    "upcomingDates": "之後的例會日期，例如 1/19 (二)、2/2 (二)；空白則不印（企業家版型的議程會印出）",
     **{m["key"]: _catalog_desc(m) for m in _ROLE_CATALOG["meta"]},
     **{r["key"]: _catalog_desc(r) for r in _ROLE_CATALOG["roles"] if r.get("kind") != "variety"},
 }

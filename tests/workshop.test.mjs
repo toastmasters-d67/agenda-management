@@ -49,9 +49,9 @@ const lib = (name) => readFile(new URL(`../lib/${name}.js`, import.meta.url), 'u
 const { AGENDA_TEMPLATES } = await import(dataUrl((await lib('agendaTemplates'))
   .replace("'./basePath'", `'${dataUrl(await lib('basePath'))}'`)
   .replace("'./workshop'", `'${dataUrl(source)}'`)));
-function renderWorkshop(speech) {
+function renderWorkshop(speech, extra) {
   return AGENDA_TEMPLATES.entrepreneur.render(
-    { speeches: [{ sessionType: 'workshop', duration: '15', ...speech }], evaluators: [], evalEvaluators: [] },
+    { speeches: [{ sessionType: 'workshop', duration: '15', ...speech }], evaluators: [], evalEvaluators: [], ...extra },
     {},
     {
       t: (k) => k, esc: (v) => String(v ?? ''), calcTimes: () => times, displayMember: (v) => v || '',
@@ -74,4 +74,11 @@ test('entrepreneur workshop host is regular weight unless speakerBold is set', (
   assert.equal(cell({}).trim(), 'Host');
   assert.equal(cell({ speakerBold: false }).trim(), 'Host');
   assert.equal(cell({ speakerBold: true }).trim(), '<strong>Host</strong>');
+});
+test('entrepreneur prints the upcoming meeting dates under the schedule line only when filled', () => {
+  const html = renderWorkshop({}, { upcomingDates: ' 1/19 (二)、2/2 (二) ' });
+  assert.match(html, /meetingSchedule<\/div>\s*<div class="hmr-text hmr-upcoming"[^>]*>upcomingDates : 1\/19 \(二\)、2\/2 \(二\)<\/div>/);
+  for (const upcomingDates of [undefined, '', '  ']) {
+    assert.ok(!renderWorkshop({}, { upcomingDates }).includes('hmr-upcoming'));
+  }
 });

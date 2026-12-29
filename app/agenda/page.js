@@ -126,6 +126,7 @@ const TRANSLATIONS = {
     foundedSince: 'Founded Since',
     fee: 'Fee',
     varietySession: 'Variety Session',
+    upcomingDates: 'Upcoming Meetings',
     meetingSchedule: 'Meeting on every 1st (中文) and 3rd (English) Tuesday evening',
   },
   zh: {
@@ -169,6 +170,7 @@ const TRANSLATIONS = {
     foundedSince: '成立日期',
     fee: '入場費',
     varietySession: '多元單元',
+    upcomingDates: '之後例會日期',
     meetingSchedule: '會議日期為每月第 1 個星期二 (中文) / 第 3 個星期二 (English)',
   },
 };
@@ -926,6 +928,7 @@ function collectData() {
     meetingTheme: val('meetingTheme'),
     timeRange: val('timeRange'),
     venueInfo: val('venueInfo'),
+    upcomingDates: val('upcomingDates'),
     receptionHost: val('receptionHost'),
     callingToOrder: val('callingToOrder'),
     welcomeTME: val('welcomeTME'),
@@ -1298,7 +1301,7 @@ function collectSaveData() {
 function applyAgendaData(d) {
   const fields = [
     'meetingDate', 'meetingNo', 'meetingTheme',
-    'timeRange', 'venueInfo',
+    'timeRange', 'venueInfo', 'upcomingDates',
     'receptionHost', 'callingToOrder', 'welcomeTME', 'tme', 'timer', 'ahCounter',
     'tableTopicsMaster', 'generalEvaluator', 'langEvaluator',
     'awardsPresenter', 'sharingFeedback',
@@ -2127,7 +2130,7 @@ function applyDefaultState() {
   const today = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   const fields = [
-    'meetingNo', 'meetingTheme',
+    'meetingNo', 'meetingTheme', 'upcomingDates',
     'receptionHost', 'callingToOrder', 'welcomeTME', 'tme', 'timer', 'ahCounter',
     'tableTopicsMaster', 'generalEvaluator', 'langEvaluator',
     'awardsPresenter', 'sharingFeedback',
@@ -2672,6 +2675,10 @@ export default function AgendaIndexPage() {
                 <div className="form-row">
                   <label>會議日期</label>
                   <input type="date" id="meetingDate" />
+                </div>
+                <div className="form-row" data-tmpl="entrepreneur" style={{ display: 'none' }}>
+                  <label>之後例會日期 Upcoming Meetings（空白則不印）</label>
+                  <input type="text" id="upcomingDates" placeholder="1/19 (二)、2/2 (二)" />
                 </div>
                 <div className="form-row" data-tmpl="standard entrepreneur china" style={{ display: 'none' }}>
                   <label>會議編號 Meeting No.</label>
