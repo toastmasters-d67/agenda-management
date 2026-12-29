@@ -1,12 +1,13 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { apiJson, apiFetch } from '@/lib/api';
-import { setAuth, clearAuth, applyRoleUI, isSystemAdmin } from '@/lib/auth';
+import { setAuth, clearAuth, applyRoleUI, isSystemAdmin, getClubId } from '@/lib/auth';
 import Sidebar from '@/components/Sidebar';
 import './home.css';
 import { withBase } from '@/lib/basePath';
 import SearchableSelect from '@/components/SearchableSelect';
+import AgendaTemplatesDialog from '@/components/AgendaTemplatesDialog';
 
 // Module-level state mirrors the original inline <script> globals — this
 // page is a deliberate lift-and-shift port (imperative DOM ops kept as-is)
@@ -276,6 +277,14 @@ async function deleteItem(id, btn) {
 }
 
 export default function HomePage() {
+  // The club whose 議程版型 dialog is open, or null.
+  const [templatesClub, setTemplatesClub] = useState(null);
+  const openTemplates = () => {
+    const cid = isSystemAdmin() ? selectedClubId : getClubId();
+    if (cid == null) { alert(isSystemAdmin() ? '請先在「查看分會」選擇分會' : '你的帳號還沒有所屬分會'); return; }
+    setTemplatesClub(cid);
+  };
+
   useEffect(() => {
     // Bridge for onclick="..." strings inside innerHTML-generated markup
     // (table rows / calendar / pagination) — same approach the legacy
@@ -326,6 +335,10 @@ export default function HomePage() {
         <header className="topbar">
           <div className="topbar-title">議程管理</div>
           <div className="topbar-actions">
+            <button className="btn-secondary write-action" onClick={openTemplates}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              議程版型
+            </button>
             <button className="btn-primary write-action" onClick={goNewAgenda}>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 5v14M5 12h14"/></svg>
               新建議程
@@ -428,6 +441,10 @@ export default function HomePage() {
           </div>
         </div>
       </div>
+
+      {templatesClub != null && (
+        <AgendaTemplatesDialog clubId={templatesClub} onClose={() => setTemplatesClub(null)} />
+      )}
     </>
   );
 }

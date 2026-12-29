@@ -5,6 +5,7 @@ import { apiJson } from '@/lib/api';
 import { setAuth, clearAuth, applyRoleUI, isSystemAdmin, canWrite, getClubId } from '@/lib/auth';
 import { MemberAC } from '@/lib/memberAutocomplete';
 import { MAX_EVAL_EVALUATORS } from '@/lib/agendaTemplates';
+import { findClubTemplate } from '@/lib/clubTemplates';
 import { ROLE_GROUP_DEFS, MEETING_ROLES, MEETING_META, clubCustomRoles } from '@/lib/meetingRoles';
 import { parseRolesSheet, resolveMemberName, isPersonField, META_IDS } from '@/lib/rolesSheet';
 import { loadPathways, CUSTOM_VALUE, pathwaySelect, levelSelect, projectSelect, suggestedDuration } from '@/lib/pathways';
@@ -146,10 +147,15 @@ function activeClubId() {
   return isSystemAdmin() ? selectedClubId : getClubId();
 }
 
-/** Drives which roles show up in the matrix — each template renders a different role set. */
-function activeTemplateKey() {
-  const club = allClubs.find((c) => c.id === activeClubId());
-  return (club && club.template_key) || 'standard';
+/**
+ * The web templates of the meetings on screen (each may use another of the
+ * club's 議程版型), or the club's default when there are none. Drives which roles
+ * show up in the matrix — each template renders a different role set.
+ */
+function activeTemplateKeys() {
+  const club = activeClub();
+  const list = meetings.length ? meetings : [{ data: {} }];
+  return [...new Set(list.map((m) => findClubTemplate(club, (m.data || {}).templateId).template_key || 'standard'))];
 }
 
 /** The active club, or null before one is picked. */
@@ -163,8 +169,8 @@ function activeClub() {
  * the column header has no room for a row of greyed-out placeholders.
  */
 function activeMetaFields() {
-  const tk = activeTemplateKey();
-  return META_FIELDS.filter((f) => !f.templates || f.templates.includes(tk));
+  const keys = activeTemplateKeys();
+  return META_FIELDS.filter((f) => !f.templates || f.templates.some((t) => keys.includes(t)));
 }
 
 // Bridge to RolesPage's React state, same pattern as window.__rolesOnCellInput
@@ -266,7 +272,7 @@ async function checkRolesAuth() {
 
 /**
  * Loads the full club list (id/name/template_key/…) into `allClubs` — needed by
- * every role (not just admins) so `activeTemplateKey()` can resolve the active
+ * every role (not just admins) so `activeTemplateKeys()` can resolve the active
  * club's template. Admins additionally get the club-picker dropdown populated
  * from the same fetch, avoiding a second round-trip.
  */
@@ -372,9 +378,9 @@ function updateRangeLabel(total) {
 
 const TEMPLATE_LABELS = { standard: '標準版', entrepreneur: '企業家', chillhihigh: 'Chill Hi High', china: 'CHINA' };
 
-/** Display name for the active club's template — used in the toolbar label and off-template row tooltips. */
+/** Display names of those templates — used in the toolbar label and off-template row tooltips. */
 function activeTemplateLabel() {
-  return TEMPLATE_LABELS[activeTemplateKey()] || activeTemplateKey();
+  return activeTemplateKeys().map((k) => TEMPLATE_LABELS[k] || k).join('、');
 }
 
 /** Surfaces which template's role set is currently shown — the list differs per template. */
@@ -401,8 +407,8 @@ function buildRows() {
   roleById = {};
   hiddenRoleCount = 0;
 
-  const tmplKey = activeTemplateKey();
-  const offTemplate = (role) => !!(role.templates && !role.templates.includes(tmplKey));
+  const tmplKeys = activeTemplateKeys();
+  const offTemplate = (role) => !!(role.templates && !role.templates.some((t) => tmplKeys.includes(t)));
 
   // Every role is registered (save / import can always resolve it); a row is
   // drawn unless it's off-template, not asked for, and empty everywhere.
@@ -1298,7 +1304,7 @@ export default function RolesPage() {
       dateTo   = r.to;
       syncDateInputs();
 
-      // Needed by everyone, not just admins — activeTemplateKey() resolves the
+      // Needed by everyone, not just admins — activeTemplateKeys() resolves the
       // active club's template from this list even for a single-club user.
       // The Pathways catalog feeds the speech sub-rows and the sheet import's
       // pathway-code check, so it has to be in before the matrix renders.

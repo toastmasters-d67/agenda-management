@@ -4,7 +4,7 @@ import { useEffect } from 'react';
 import { apiJson } from '@/lib/api';
 import { setAuth, clearAuth, applyRoleUI, isSystemAdmin, getClubId } from '@/lib/auth';
 import { AGENDA_TEMPLATES, TEMPLATE_OPTIONS, templateAssetDefaults } from '@/lib/agendaTemplates';
-import { WORD_TEMPLATE_FIELDS, WORD_FIELDS, WORD_LOOPS, WORD_PICTURES, WORD_DEFAULT_TEMPLATE, checkWordTemplate, wordKnownTags } from '@/lib/wordExport';
+import { wordKnownTags } from '@/lib/wordExport';
 import { CUSTOM_ROLES_FIELD, MEETING_ROLES, newCustomRoleId } from '@/lib/meetingRoles';
 import Sidebar from '@/components/Sidebar';
 import './club.css';
@@ -456,22 +456,6 @@ function fieldHtml(f) {
       <button type="button" class="btn-mini-c" onclick="window.__clubAddRole()">＋ 新增角色</button>
     </div>`;
   }
-  if (f.type === 'word') {
-    const scene = f.lang === 'en' ? '英文場' : '中文場';
-    return `<div class="modal-field">
-      <label>${f.label}</label>
-      <p class="word-tpl-rule">有上傳時，${scene}下載 Word、PDF、JPG 都用這份範本的版型；
-        沒有上傳時，PDF、JPG 跟著網頁議程的版型${f.lang === 'en' ? '，Word 用中文場範本或系統預設範本' : '，Word 用系統預設範本'}。</p>
-      <div class="word-tpl-status" id="stat_${f.key}"></div>
-      <div class="word-tpl-actions">
-        <input type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" onchange="window.__clubUploadWord(this, '${f.key}')">
-        <button type="button" class="btn-mini-c" id="clear_${f.key}" onclick="window.__clubClearWord('${f.key}')">移除範本</button>
-        ${f.help ? `<a class="btn-mini-c" href="${WORD_DEFAULT_TEMPLATE}" download="議程預設範本.docx">下載預設範本</a>` : ''}
-      </div>
-      <div class="word-tpl-msg" id="msg_${f.key}"></div>
-      ${f.help ? wordHelpHtml() : ''}
-    </div>`;
-  }
   if (f.type === 'color') {
     return `<div class="modal-field"><label>${f.label}</label><input type="color" id="f_${f.key}" class="color-input"></div>`;
   }
@@ -505,9 +489,10 @@ function buildFieldsHtml(fields) {
   }
   return html;
 }
-// A template's own fields plus the club-level ones (own roles, Word template).
+// A template's own fields plus the club-level one (own roles). Word files and
+// extra templates are managed on /home (components/AgendaTemplatesDialog.js).
 function templateFields(tk) {
-  return [...((AGENDA_TEMPLATES[tk] || {}).settings || []), CUSTOM_ROLES_FIELD, ...WORD_TEMPLATE_FIELDS];
+  return [...((AGENDA_TEMPLATES[tk] || {}).settings || []), CUSTOM_ROLES_FIELD];
 }
 function renderTemplateFields(tk) {
   const fields = templateFields(tk);
@@ -527,8 +512,6 @@ function populateTemplateFields(c, tk) {
     if (f.type === 'image') {
       modalImgUrls[f.key] = stored || null;
       setPreview(`prev_${f.key}`, modalImgUrls[f.key] || dflt[f.key] || null);
-    } else if (f.type === 'word') {
-      modalImgUrls[f.key] = stored || null;
     } else if (f.type === 'roles') {
       modalCustomRoles = (Array.isArray(stored) ? stored : []).map((r) => ({ id: r.id, zh: r.zh || '', en: r.en || '' }));
       renderCustomRoles();
@@ -545,7 +528,6 @@ function populateTemplateFields(c, tk) {
   });
   document.querySelectorAll('#modal input[type=file]').forEach((el) => { el.value = ''; });
   pendingFiles = {};
-  fields.filter((f) => f.type === 'word').forEach((f) => setWordStatus(f.key));
 }
 // Re-render fields when the template select changes (keeps saved values).
 function onTemplateChange() {
@@ -605,67 +587,6 @@ function customRolesProblem() {
   return '';
 }
 
-// ---- Word template (club-level, shown for every agenda template) ----
-// Reference of the marks a template may use, from lib/wordExport.js.
-function wordHelpHtml() {
-  const rows = (list) => list.map(([k, d]) => `<li><code>{{${k}}}</code>${d ? ` ${d}` : ''}</li>`).join('');
-  const groups = Object.entries(WORD_FIELDS)
-    .map(([g, list]) => `<div class="word-help-group"><strong>${g}</strong><ul>${rows(list)}</ul></div>`).join('');
-  const loops = Object.entries(WORD_LOOPS).map(([name, { desc, fields }]) => `<div class="word-help-group">
-      <strong>{{#${name}}} … {{/${name}}}</strong>：${desc}<ul>${rows(fields)}</ul></div>`).join('');
-  return `<details class="word-help">
-    <summary>可用的標記（點開查看）</summary>
-    <p>在 Word 裡輸入 <code>{{標記}}</code>，下載時會換成當次例會的資料。重複的項目（演講、講評員…）把開頭
-      <code>{{#演講}}</code> 與結尾 <code>{{/演講}}</code> 放在表格的同一列，該列會依人數重複。建議從「下載預設範本」開始改。</p>
-    ${groups}${loops}
-    <div class="word-help-group"><strong>圖片</strong>：在 Word 放一張佔位圖片，替代文字設為標記，下載時換成當次的圖片（裁成佔位圖的大小）<ul>${rows(WORD_PICTURES)}</ul></div>
-    <div class="word-help-group"><strong>填滿頁面</strong>：議程表格的「替代文字 → 標題」設為
-      <code>{{填滿:150}}</code>（單位 mm），下載時會依這場的列數把表格拉高到這個高度，演講多寡都填滿 A4；
-      已經夠高的場次不會再拉長。數字請量「頁面剩下多少可以給表格」再減一點緩衝。</div>
-  </details>`;
-}
-
-function setWordStatus(key, note) {
-  const st = document.getElementById(`stat_${key}`);
-  if (!st) return;
-  if (pendingFiles[key]) st.textContent = `已選擇「${pendingFiles[key].name}」，儲存時上傳`;
-  // The uploaded file itself is downloadable here — 下載預設範本 is the system's, not the club's.
-  else if (modalImgUrls[key]) {
-    st.innerHTML = `已上傳分會範本（PDF、JPG 也用這個版型）
-      <a href="${escAttr(modalImgUrls[key])}" download target="_blank" rel="noopener">下載目前範本</a>`;
-  } else st.textContent = '未上傳';
-  // Nothing to remove when nothing is uploaded or staged.
-  const clear = document.getElementById(`clear_${key}`);
-  if (clear) clear.disabled = !modalImgUrls[key] && !pendingFiles[key];
-  const msg = document.getElementById(`msg_${key}`);
-  if (msg) msg.innerHTML = note || '';
-}
-
-// Check a chosen .docx before staging it: a broken template is refused,
-// unknown marks only warn (they'd print blank).
-async function uploadClubWord(input, key) {
-  const file = input.files[0];
-  if (!file) return;
-  const club = { settings: { custom_roles: modalCustomRoles } };
-  const { errors, unknown } = await checkWordTemplate(await file.arrayBuffer(), club);
-  if (errors.length) {
-    input.value = '';
-    setWordStatus(key, `<span class="word-err">範本有錯，請修正後再上傳：<br>${errors.map(escAttr).join('<br>')}</span>`);
-    return;
-  }
-  pendingFiles[key] = file;
-  setWordStatus(key, unknown.length
-    ? `<span class="word-warn">這些標記系統不認得，下載時會是空白：${unknown.map((u) => `{{${escAttr(u)}}}`).join('、')}</span>`
-    : '<span class="word-ok">範本檢查通過</span>');
-}
-
-function clearClubWord(key) {
-  delete pendingFiles[key];
-  modalImgUrls[key] = null;
-  document.querySelectorAll(`#modal input[type=file][onchange*="${key}"]`).forEach((el) => { el.value = ''; });
-  setWordStatus(key, '儲存後移除：PDF、JPG 改回網頁版型，檔案也會一併刪除');
-}
-
 // Stage a chosen image locally (preview only). Actual R2 upload happens in
 // saveClub(), once the club id is known, so files are filed under the club.
 function uploadClubImage(input, field) {
@@ -677,23 +598,14 @@ function uploadClubImage(input, field) {
   if (st) st.textContent = '已選擇，儲存時上傳';
 }
 
-// Some systems hand over a .docx with an empty MIME type; R2 should still
-// serve it as Word.
-function fileType(file) {
-  if (file.type) return file.type;
-  return /\.docx$/i.test(file.name)
-    ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-    : 'application/octet-stream';
-}
-
 // Upload one staged file to R2 under the given club, return its public URL.
 async function uploadStagedImage(file, clubId) {
   const { uploadUrl, publicUrl } = await apiJson('/upload/presign', {
     method: 'POST',
-    body: { filename: file.name, content_type: fileType(file), club_id: clubId },
+    body: { filename: file.name, content_type: file.type || 'application/octet-stream', club_id: clubId },
   });
   const uploadRes = await fetch(uploadUrl, {
-    method: 'PUT', headers: { 'Content-Type': fileType(file) }, body: file,
+    method: 'PUT', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file,
   });
   if (!uploadRes.ok) throw new Error('上傳至雲端失敗');
   return publicUrl;
@@ -728,7 +640,7 @@ function buildClubPayload() {
   };
   fields.forEach((f) => {
     let val;
-    if (f.type === 'image' || f.type === 'word') {
+    if (f.type === 'image') {
       val = modalImgUrls[f.key] ?? null;
     } else if (f.type === 'roles') {
       val = modalCustomRoles
@@ -804,8 +716,6 @@ export default function ClubPage() {
     window.__clubOpenModal = openModal;
     window.__clubDelete = deleteClub;
     window.__clubUploadImage = uploadClubImage;
-    window.__clubUploadWord = uploadClubWord;
-    window.__clubClearWord = clearClubWord;
     window.__clubAddRole = addCustomRole;
     window.__clubEditRole = editCustomRole;
     window.__clubRemoveRole = removeCustomRole;
@@ -825,14 +735,15 @@ export default function ClubPage() {
       const ok = await checkClubAuth();
       if (!ok) return;
       await Promise.all([fetchClubs(), fetchMembers()]);
+      // 議程管理 › 議程版型 links here for a club's layout settings.
+      const tplClub = parseInt(new URLSearchParams(location.search).get('template'));
+      if (clubs.some((c) => c.id === tplClub)) openModal(tplClub, 'template');
       // Meta redirects back here with ?code=… after an authorisation.
       await resumeMetaConnect();
     })();
 
     return () => {
       delete window.__clubOpenModal;
-      delete window.__clubUploadWord;
-      delete window.__clubClearWord;
       delete window.__clubAddRole;
       delete window.__clubEditRole;
       delete window.__clubRemoveRole;
@@ -955,6 +866,7 @@ export default function ClubPage() {
             <div id="modalGroupTemplate" className="modal-group">
               {/* 版型專屬欄位（依 template manifest 動態產生：版型區） */}
               <div id="tmplFieldsTemplate"></div>
+              <p className="modal-hint">Word 範本，以及特別活動、演講比賽等其他版型，在<a href={withBase('/home')}>議程管理</a>的「議程版型」按鈕設定。</p>
             </div>
 
             {/* Meta App 設定與授權狀態（自有端點，不走分會 PUT） */}

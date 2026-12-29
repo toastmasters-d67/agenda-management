@@ -1,0 +1,39 @@
+/* Online Word template editor (components/WordTemplateEditor.js); buttons and
+   fields come from agenda-templates-dialog.css. */
+.wte { position: fixed; inset: 0; z-index: 1100; display: flex; flex-direction: column; background: #e2e8f0; }
+.wte-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 18px; background: #fff; border-bottom: 1px solid #cbd5e1; }
+.wte-bar h3 { flex: 1 1 200px; min-width: 0; margin: 0; font-size: 15px; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wte-legend { font-size: 12px; color: #475569; }
+.wte-legend i { display: inline-block; width: 14px; height: 14px; margin-right: 4px; border-radius: 3px; background: #bfdbfe; vertical-align: -2px; }
+.wte .at-btn:disabled { opacity: 0.45; pointer-events: none; }
+.wte-main { flex: 1; min-height: 0; display: flex; }
+.wte-preview { position: relative; flex: 1; min-width: 0; overflow: auto; padding: 18px; }
+.wte-busy { position: sticky; top: 0; left: 0; z-index: 2; width: max-content; padding: 4px 12px; border-radius: 99px; background: #0f172a; color: #fff; font-size: 12px; }
+.wte-doc { width: max-content; min-width: 100%; }
+.wte-doc .docx-wrapper { padding: 0; background: transparent; }
+.wte-doc .docx-wrapper > section { margin-bottom: 18px; box-shadow: 0 2px 14px rgba(0, 0, 0, 0.2); }
+.wte-doc [data-para] { cursor: pointer; }
+.wte-doc [data-para]:hover { outline: 1px dashed #2563eb; }
+/* Over the template's own shading, so by box-shadow rather than background. */
+.wte-doc .wte-marked { box-shadow: inset 0 0 0 100px rgba(59, 130, 246, 0.28); }
+.wte-doc .wte-selected, .wte-doc .wte-selected:hover { outline: 2px solid #2563eb; }
+
+.wte-panel { width: 340px; flex-shrink: 0; display: flex; flex-direction: column; gap: 10px; padding: 14px; overflow-y: auto; background: #fff; border-left: 1px solid #cbd5e1; }
+.wte-nav, .wte-actions { display: flex; gap: 8px; }
+.wte-help { font-size: 13px; line-height: 1.8; color: #334155; }
+.wte-help ol { padding-left: 20px; }
+.wte-panel textarea { width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 7px; font-family: inherit; font-size: 13px; resize: vertical; }
+.wte-panel textarea:focus { outline: none; border-color: #004165; }
+.wte-marks { flex: 1; min-height: 160px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px; }
+.wte-marks p { padding: 10px; font-size: 12px; color: #64748b; }
+.wte-group { position: sticky; top: 0; padding: 5px 10px; background: #f1f5f9; color: #475569; font-size: 11px; font-weight: 700; }
+.wte-marks button { display: block; width: 100%; padding: 6px 10px; border: none; background: none; color: #0f172a; font-family: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.wte-marks button:hover, .wte-marks button:focus-visible { background: #e6f0f7; outline: none; }
+.wte-marks small { margin-left: 8px; color: #94a3b8; }
+.wte-error { padding: 8px 10px; border-radius: 8px; background: #fef2f2; color: #b91c1c; font-size: 12.5px; }
+
+@media (max-width: 800px) {
+  .wte-main { flex-direction: column; }
+  .wte-panel { width: auto; height: 55%; border-left: none; border-top: 1px solid #cbd5e1; }
+}
+.wte-tip { display: block; margin-top: 4px; font-size: 11.5px; line-height: 1.6; color: #64748b; }
