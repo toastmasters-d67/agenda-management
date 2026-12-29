@@ -69,7 +69,9 @@ test('entrepreneur workshop title prints no blank lines for a missing title or i
     '<strong>— 調酒工作坊 —<br>A<br>B</strong><p class="workshop-intro">C<br>D</p>',
   );
 });
-test('entrepreneur workshop host prints in regular weight like every other role', () => {
-  const cell = renderWorkshop({ sessionLabel: '新會員入會儀式', speaker: 'Host' }).match(/<td class="taker-cell workshop-bio">([\s\S]*?)<\/td>/)[1];
-  assert.equal(cell.trim(), 'Host');
+test('entrepreneur workshop host is regular weight unless speakerBold is set', () => {
+  const cell = (extra) => renderWorkshop({ sessionLabel: '新會員入會儀式', speaker: 'Host', ...extra }).match(/<td class="taker-cell workshop-bio">([\s\S]*?)<\/td>/)[1];
+  assert.equal(cell({}).trim(), 'Host');
+  assert.equal(cell({ speakerBold: false }).trim(), 'Host');
+  assert.equal(cell({ speakerBold: true }).trim(), '<strong>Host</strong>');
 });

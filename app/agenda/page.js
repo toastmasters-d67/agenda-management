@@ -433,6 +433,9 @@ function renderSpeechForms() {
         <input type="text" class="member-ac" value="${sp.speaker}" oninput="window.__idxUpdateSpeech(${i},'speaker',this.value)" placeholder="e.g. John Smith, TM">
       </div>
       <div class="form-row">
+        <label><input type="checkbox" class="sp-speaker-bold" style="width:auto" ${sp.speakerBold === true ? 'checked' : ''} onchange="window.__idxUpdateSpeech(${i},'speakerBold',this.checked)"> 工作坊講師／主持人姓名加粗（企業家版型的網頁、PDF、JPG）</label>
+      </div>
+      <div class="form-row">
         <label>時長 Duration</label>
         <input type="text" class="sp-duration" value="${sp.duration}" oninput="window.__idxUpdateSpeech(${i},'duration',this.value)" placeholder="5'-7'">
         ${durationHintHtml(sp)}

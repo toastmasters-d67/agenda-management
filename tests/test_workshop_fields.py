@@ -13,3 +13,13 @@ def test_workshop_patch_preserves_speech_slots_and_independent_awards_duration()
     assert data["durationOverrides"]["awardsMins"] == "1"
     with pytest.raises(HTTPException):
         _apply_agenda_fields(data, {"speeches": [{"sessionType": "invalid"}]})
+
+
+def test_speaker_bold_is_stored_as_a_boolean():
+    data = {"speeches": [{"speaker": "A"}]}
+    _apply_agenda_fields(data, {"speeches": [{"speakerBold": True}]})
+    assert data["speeches"][0]["speakerBold"] is True
+    _apply_agenda_fields(data, {"speeches": [{"speakerBold": False}]})
+    assert data["speeches"][0]["speakerBold"] is False
+    with pytest.raises(HTTPException):
+        _apply_agenda_fields(data, {"speeches": [{"speakerBold": "false"}]})
