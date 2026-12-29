@@ -18,11 +18,33 @@ let clubMembers = [];      // active members of the club being paired into / edi
 let membersClubId = null;  // which club `clubMembers` was loaded for
 let selectedClubId = null; // system admin's club picker
 let editingId = null;
+let lifecycle = null;      // { id, action } while the 停用／恢復／除役 dialog is open
 
 // A badge reads its content about once a minute; a few missed reads is offline.
 const ONLINE_WINDOW_MS = 3 * 60 * 1000;
 
-const STATUS_LABEL = { active: '使用中', pending: '未綁定', disabled: '已停用' };
+const STATUS_LABEL = { active: '使用中', pending: '未綁定', disabled: '已停用', retired: '已除役' };
+
+// The reasons the device protocol names for each action (README「機台管理」).
+const REASON_LABEL = {
+  DEVICE_LOST: '裝置遺失', SECURITY_RISK: '安全疑慮', ADMIN_ACTION: '管理員操作',
+  DEVICE_RECOVERED: '裝置已找回', SECURITY_CLEARED: '安全疑慮已排除',
+  DEVICE_REPLACED: '已更換新裝置', DAMAGED: '損壞', DECOMMISSIONED: '不再使用',
+};
+const LIFECYCLE = {
+  suspend: {
+    title: '停用名牌', button: '停用', reasons: ['DEVICE_LOST', 'SECURITY_RISK', 'ADMIN_ACTION'],
+    hint: '名牌會立刻斷線並無法登入，綁定會保留，之後可以恢復使用。',
+  },
+  reactivate: {
+    title: '恢復使用', button: '恢復使用', reasons: ['DEVICE_RECOVERED', 'SECURITY_CLEARED', 'ADMIN_ACTION'],
+    hint: '名牌可以重新連線，並顯示原本綁定的會員。',
+  },
+  retire: {
+    title: '除役名牌', button: '永久除役', reasons: ['DEVICE_REPLACED', 'DAMAGED', 'DECOMMISSIONED'],
+    hint: '名牌的憑證會全部撤銷，而且同一台裝置不能再註冊。這個動作無法復原。',
+  },
+};
 
 const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g,
   (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -68,6 +90,8 @@ async function loadClubs() {
     const clubs = await apiJson('/clubs');
     const options = clubs.map((c) => `<option value="${c.id}">${escHtml(c.name)}</option>`).join('');
     document.getElementById('clubPickerSelect').innerHTML = '<option value="">— 全部分會 —</option>' + options;
+    document.getElementById('eClub').innerHTML = '<option value="">— 未指定 —</option>' + options;
+    document.getElementById('eClubField').style.display = '';
     document.getElementById('clubPickerBar').style.display = '';
   } catch {
     console.error('載入分會失敗');
@@ -104,7 +128,7 @@ function updateStats() {
 function renderList() {
   const q = document.getElementById('searchInput').value.trim().toLowerCase();
   const list = q
-    ? machines.filter((m) => [m.name, m.serial, m.nameZh, m.nameEn, m.username, m.clubName]
+    ? machines.filter((m) => [m.name, m.serial, m.productId, m.nameZh, m.nameEn, m.username, m.clubName]
         .some((v) => (v || '').toLowerCase().includes(q)))
     : machines;
   document.getElementById('badgeCount').textContent = `${list.length} 台`;
@@ -126,21 +150,28 @@ function renderList() {
       <td>
         <div class="mc-name-zh">${escHtml(m.name) || '<span class="mc-muted">未命名</span>'}</div>
         <div class="mc-username">${escHtml(m.serial)}</div>
-        ${showClub ? `<div class="mc-name-en">${escHtml(m.clubName)}</div>` : ''}
+        ${m.isDevice ? `<div class="mc-name-en">${escHtml(deviceInfo(m))}</div>` : ''}
+        ${showClub ? `<div class="mc-name-en">${escHtml(m.clubName) || '<span class="mc-warn">尚未指定分會</span>'}</div>` : ''}
       </td>
       <td>${member}</td>
-      <td class="col-status"><span class="status-badge ${m.status}">${STATUS_LABEL[m.status] || m.status}</span></td>
+      <td class="col-status"><span class="status-badge ${m.status}">${STATUS_LABEL[m.status] || m.status}</span>
+        ${['disabled', 'retired'].includes(m.status) && m.statusReason
+          ? `<div class="mc-name-en" title="${escHtml([formatTime(m.statusAt), m.statusNote].filter(Boolean).join('・'))}">${escHtml(REASON_LABEL[m.statusReason] || m.statusReason)}</div>` : ''}</td>
       <td class="col-seen" title="${escHtml(formatTime(m.lastSeenAt))}">
         <span class="online-dot ${isOnline(m) ? 'on' : ''}"></span>${formatSeen(m.lastSeenAt)}
       </td>
       <td class="col-actions td-actions">
-        <button class="btn-edit-row" onclick="window.__machineEdit(${m.id})">編輯</button>
-        <button class="btn-del-row" onclick="window.__machineDelete(${m.id})" title="刪除機台">
+        ${m.status === 'retired' ? '' : `<button class="btn-edit-row" onclick="window.__machineEdit(${m.id})">編輯</button>`}
+        ${m.isDevice ? '' : `<button class="btn-del-row" onclick="window.__machineDelete(${m.id})" title="刪除機台">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
-        </button>
+        </button>`}
       </td>
     </tr>`;
   }).join('');
+}
+
+function deviceInfo(m) {
+  return [m.productId, m.hardwareRevision, m.firmwareVersion && `韌體 ${m.firmwareVersion}`].filter(Boolean).join('・');
 }
 
 // Fills a member <select> with the active members of `clubId`.
@@ -209,19 +240,36 @@ async function openEditModal(id) {
   editingId = id;
   document.getElementById('eSerial').textContent = m.serial;
   document.getElementById('eSub').textContent = [
+    deviceInfo(m),
     m.clubName,
     m.boundAt ? `綁定於 ${formatTime(m.boundAt)}${m.boundBy ? `（${m.boundBy}）` : ''}` : '',
   ].filter(Boolean).join('・');
   document.getElementById('eName').value = m.name || '';
-  document.getElementById('eStatus').value = m.status === 'disabled' ? 'disabled' : 'active';
+  document.getElementById('eClub').value = m.clubId ?? '';
+  document.getElementById('eSuspendBtn').style.display = m.status === 'disabled' ? 'none' : '';
+  document.getElementById('eReactivateBtn').style.display = m.status === 'disabled' ? '' : 'none';
   document.getElementById('eUnbindBtn').disabled = !m.username;
   setMsg('eMsg', '');
   document.getElementById('editModal').classList.add('open');
+  await fillEditMembers(isSystemAdmin() ? m.clubId : 'own', m.username);
+}
+
+async function fillEditMembers(clubId, username) {
+  const el = document.getElementById('eMember');
+  if (clubId == null) { el.innerHTML = '<option value="">— 請先指定分會 —</option>'; return; }
   try {
-    await loadClubMembers(isSystemAdmin() ? m.clubId : 'own');
-    document.getElementById('eMember').innerHTML = memberOptions('— 未綁定 —');
-    document.getElementById('eMember').value = m.username || '';
+    await loadClubMembers(clubId);
+    el.innerHTML = memberOptions('— 未綁定 —');
+    el.value = username || '';
   } catch (e) { setMsg('eMsg', `載入會員失敗：${e.message}`); }
+}
+
+// System admin only: another club means another list of members to bind.
+function onEditClubChange() {
+  const m = machines.find((x) => x.id === editingId);
+  if (!m) return;
+  const clubId = parseInt(document.getElementById('eClub').value) || null;
+  fillEditMembers(clubId, clubId === m.clubId ? m.username : '');
 }
 
 function closeEditModal() {
@@ -233,7 +281,10 @@ async function saveMachine() {
   const m = machines.find((x) => x.id === editingId);
   if (!m) return;
   const username = document.getElementById('eMember').value;
-  if (m.username && !username) {
+  const clubId = isSystemAdmin() ? parseInt(document.getElementById('eClub').value) || null : m.clubId;
+  if (m.clubId && !clubId) { setMsg('eMsg', '請選擇分會'); return; }
+  const moved = clubId !== m.clubId;
+  if (m.username && !username && !moved) {
     setMsg('eMsg', '要取消綁定請按「解除綁定」');
     return;
   }
@@ -242,8 +293,8 @@ async function saveMachine() {
       method: 'PUT',
       body: {
         name: document.getElementById('eName').value,
-        username: username && username !== m.username ? username : null,
-        status: document.getElementById('eStatus').value,
+        username: username && (moved || username !== m.username) ? username : null,
+        club_id: moved ? clubId : null,
       },
     });
     closeEditModal();
@@ -252,12 +303,54 @@ async function saveMachine() {
 }
 
 async function unbindMachine() {
-  if (!confirm('確定要解除綁定嗎？\n名牌會回到配對畫面，之後需要重新輸入配對碼。')) return;
+  const m = machines.find((x) => x.id === editingId);
+  if (!confirm(m?.isDevice
+    ? '確定要解除綁定嗎？\n名牌會停止顯示這位會員，之後可以直接改綁其他會員。'
+    : '確定要解除綁定嗎？\n名牌會回到配對畫面，之後需要重新輸入配對碼。')) return;
   try {
     await apiJson(`/machines/${editingId}`, { method: 'PUT', body: { unbind: true } });
     closeEditModal();
     await fetchMachines();
   } catch (e) { setMsg('eMsg', e.message); }
+}
+
+// ---------------------------------------------------------------- suspend / reactivate / retire
+function openLifecycle(action) {
+  const m = machines.find((x) => x.id === editingId);
+  if (!m) return;
+  const a = LIFECYCLE[action];
+  lifecycle = { id: m.id, action };
+  closeEditModal();
+  document.getElementById('lTitle').textContent = a.title;
+  document.getElementById('lSerial').textContent = m.name || m.serial;
+  document.getElementById('lHint').textContent = a.hint;
+  document.getElementById('lReason').innerHTML = a.reasons.map((r) => `<option value="${r}">${REASON_LABEL[r]}</option>`).join('');
+  document.getElementById('lNote').value = '';
+  document.getElementById('lSubmit').textContent = a.button;
+  setMsg('lMsg', '');
+  document.getElementById('lifecycleModal').classList.add('open');
+}
+
+function closeLifecycle() {
+  document.getElementById('lifecycleModal').classList.remove('open');
+  lifecycle = null;
+}
+
+async function submitLifecycle() {
+  if (!lifecycle) return;
+  const btn = document.getElementById('lSubmit');
+  btn.disabled = true;
+  try {
+    await apiJson(`/devices/${lifecycle.id}/${lifecycle.action}`, {
+      method: 'POST',
+      body: {
+        reason: document.getElementById('lReason').value,
+        description: document.getElementById('lNote').value.trim() || null,
+      },
+    });
+    closeLifecycle();
+    await fetchMachines();
+  } catch (e) { setMsg('lMsg', e.message); } finally { btn.disabled = false; }
 }
 
 async function deleteMachine(id) {
@@ -280,6 +373,8 @@ export default function MachinesPage() {
     const editOutside = outside('editModal', closeEditModal);
     document.getElementById('pairModal').addEventListener('click', pairOutside);
     document.getElementById('editModal').addEventListener('click', editOutside);
+    const lifecycleOutside = outside('lifecycleModal', closeLifecycle);
+    document.getElementById('lifecycleModal').addEventListener('click', lifecycleOutside);
 
     // "x 分鐘前" goes stale on an open page; redraw it now and then.
     const tick = setInterval(() => { if (machines.length) { updateStats(); renderList(); } }, 30000);
@@ -296,6 +391,7 @@ export default function MachinesPage() {
       clearInterval(tick);
       document.getElementById('pairModal')?.removeEventListener('click', pairOutside);
       document.getElementById('editModal')?.removeEventListener('click', editOutside);
+      document.getElementById('lifecycleModal')?.removeEventListener('click', lifecycleOutside);
       delete window.__machineEdit;
       delete window.__machineDelete;
     };
@@ -443,6 +539,13 @@ export default function MachinesPage() {
             <label>名牌名稱</label>
             <input type="text" id="eName" maxLength={100} />
           </div>
+          <div className="modal-field" id="eClubField" style={{ display: 'none' }}>
+            <label>所屬分會</label>
+            <SearchableSelect id="eClub" onChange={onEditClubChange} placeholder="輸入分會名稱搜尋…" emptyText="找不到符合的分會">
+              <option value="">— 未指定 —</option>
+            </SearchableSelect>
+            <div className="field-hint">換到其他分會時，原本綁定的會員會解除。</div>
+          </div>
           <div className="modal-field">
             <label>綁定會員</label>
             <SearchableSelect id="eMember" placeholder="輸入姓名或帳號搜尋…" emptyText="找不到符合的會員">
@@ -451,17 +554,42 @@ export default function MachinesPage() {
             <div className="field-hint">換成其他會員後，名牌會在一分鐘內自動更新，不需要重新配對。</div>
           </div>
           <div className="modal-field">
-            <label>狀態</label>
-            <select id="eStatus">
-              <option value="active">啟用</option>
-              <option value="disabled">停用（名牌顯示「已停用」，保留綁定）</option>
-            </select>
+            <label>停用與除役</label>
+            <div className="lifecycle-row">
+              <button className="btn-lifecycle" id="eSuspendBtn" onClick={() => openLifecycle('suspend')}>停用…</button>
+              <button className="btn-lifecycle" id="eReactivateBtn" onClick={() => openLifecycle('reactivate')}>恢復使用…</button>
+              <button className="btn-lifecycle danger" onClick={() => openLifecycle('retire')}>除役…</button>
+            </div>
           </div>
           <div id="eMsg" className="form-msg"></div>
           <div className="modal-actions">
             <button className="btn-unbind" id="eUnbindBtn" onClick={unbindMachine}>解除綁定</button>
             <button className="btn-modal-cancel" onClick={closeEditModal}>取消</button>
             <button className="btn-modal-save" onClick={saveMachine}>儲存</button>
+          </div>
+        </div>
+      </div>
+
+      <div className="modal-overlay" id="lifecycleModal">
+        <div className="modal">
+          <div className="modal-header">
+            <h3 id="lTitle"></h3>
+            <button className="modal-close" onClick={closeLifecycle}>✕</button>
+          </div>
+          <div className="modal-user-info"><div className="modal-user-info-name" id="lSerial"></div></div>
+          <p className="modal-hint" id="lHint"></p>
+          <div className="modal-field">
+            <label>原因</label>
+            <select id="lReason"></select>
+          </div>
+          <div className="modal-field">
+            <label>說明（選填）</label>
+            <input type="text" id="lNote" maxLength={500} />
+          </div>
+          <div id="lMsg" className="form-msg"></div>
+          <div className="modal-actions">
+            <button className="btn-modal-cancel" onClick={closeLifecycle}>取消</button>
+            <button className="btn-modal-save" id="lSubmit" onClick={submitLifecycle}></button>
           </div>
         </div>
       </div>

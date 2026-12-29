@@ -1138,6 +1138,9 @@ https://<你的網域>/api/mcp
 | `CREDENTIALS_SECRET_KEY` | 加密 AI 金鑰與 Meta App Secret 的主密鑰（`openssl rand -base64 32`）。**未設定時儲存金鑰會直接失敗**，不會以明文落地 |
 | `MS_CLIENT_ID` / `MS_CLIENT_SECRET` | Microsoft 登入用的 Entra App（見「Microsoft 帳號登入」）。**選填**：沒設就不顯示 Microsoft 按鈕 |
 | `MCP_TOKEN_SECRET` | 簽 MCP access token 的密鑰（`python -c "import secrets; print(secrets.token_urlsafe(48))"`）。**必須和 `JWT_SECRET` 不同**；正式站與預覽站建議各用一把。未設定時 MCP 與 OAuth 端點回 503，其他功能不受影響 |
+| `DEVICE_BOOTSTRAP_KEY` | 選填，電子名牌的 MQTT 註冊用：和韌體約定的 64 字元固定字串（見「機台管理」） |
+| `EMQX_API_URL`／`EMQX_API_KEY`／`EMQX_API_SECRET` | 選填，同上：EMQX 5 管理 API 的網址（不含 `/api/v5`）與 API Key |
+| `MQTT_BROKER_HOST`／`MQTT_BROKER_PORT` | 選填，同上：回給裝置的 broker 位址；port 預設 8883 |
 | `AGENDA_RENDER_URL` | 選填。`export_agenda` 呼叫議程輸出服務的網址（Next 那一側，例如本機 `http://localhost:3000`）。正式站不用設 |
 | `CHROME_EXECUTABLE_PATH` | 只有本機開發要設：本機 Chrome 執行檔路徑，給 `/svc/agenda-export` 用 |
 | `MCP_PUBLIC_ORIGIN` | 選填。寫死對外網址（例如 `https://agenda.example.com`），MCP 的 resource／issuer 就不再從 `X-Forwarded-Host` 推算。Vercel 上不用設 |
@@ -1360,7 +1363,7 @@ alembic upgrade head
 17. `0017` — `users` 加 `email`（不分大小寫唯一）與 `ms_sub`（綁定的 Microsoft 身分，唯一）
 18. `0018` — `oauth_refresh_tokens` 加 `grant_id`（授權的固定識別碼，回填為原 `token_hash`，已發出的 access token 不受影響）與 `prev_token_hash`（refresh token 輪換與重複使用偵測）
 19. `0019` — 建立 `club_memberships`（多分會會籍，每列一個人 × 分會與在該分會的角色），以現有的 `users.club_id`／`users.role` 回填；`oauth_refresh_tokens` 加 `active_club_id`（MCP `switch_club`）
-20. `0020` — 建立 `machines`、`machine_pairings`、`machine_tokens`（電子名牌，見「機台管理」）
+20. `0020` — 建立 `machines`、`machine_pairings`、`machine_tokens`（電子名牌，見「機台管理」；`0031` 加上 MQTT 裝置註冊）
 21. `0021` — `clubs.template_key` 預設值改為 `compact`
 22. `0022` — 版型 `compact` 改名為 `standard`（既有分會一併更新），預設值改為 `standard`
 
@@ -1461,7 +1464,7 @@ DATABASE_URL=postgresql://user:pass@ep-xxx-pooler.../neondb?sslmode=require
 | `/social` | `app/social/page.js` | 社群發文，AI 產生文案／生圖、海報版型、各平台版本與規則檢查、發布；個人與分會共用 AI 金鑰也在這裡設定 | `club_admin`（寫入） |
 | `/member` | `app/member/page.js` | 會員管理，新增、編輯（含 Email）、批量匯入、審核、重設密碼、移除會員；system_admin 另可設定角色與所屬分會 | `club_admin`（寫入） |
 | `/club` | `app/club/page.js` | 分會管理：新增／刪除分會、品牌、版型設定、社群帳號（Meta App）設定 | `system_admin`；`club_admin` 只看到並編輯自己的分會，不能新增／刪除 |
-| `/machines` | `app/machines/page.js` | 機台管理：輸入名牌上的配對碼綁定會員、換綁、停用、解除綁定、刪除；顯示最後上線時間 | `club_admin` |
+| `/machines` | `app/machines/page.js` | 機台管理：輸入名牌上的配對碼綁定會員、換綁、解除綁定、停用／恢復／除役（需選原因）、刪除；系統管理員可指定機台所屬分會；顯示型號、韌體與最後上線時間 | `club_admin` |
 | `/pathways` | `app/pathways/page.js` | Pathways 路徑管理：路徑、各級必修、專案中英名稱、選修清單 | `system_admin` |
 | `/change-password` | `app/change-password/page.js` | 修改密碼；admin 建立帳號後首次登入強制跳轉；沒有密碼的帳號在這裡設定第一組（不需舊密碼） | 任何登入用戶 |
 | `/mcp` | `app/mcp/page.js` | 「AI 助理串接」：Claude／ChatGPT／Codex 串接步驟、授權選項說明、全部 MCP 功能與所需授權和角色（依登入者角色標出可用的項目）。網址、scope、工具清單都由 `GET /api/mcp/catalog` 提供 | 任何登入用戶 |
@@ -1596,6 +1599,29 @@ DATABASE_URL=postgresql://user:pass@ep-xxx-pooler.../neondb?sslmode=require
 
 ### 機台管理（電子名牌）
 
+名牌有兩種，都在 `/machines` 頁管理、都存在 `machines` 表：**MQTT 裝置**（`/api/devices/*`，照裝置平台的協定）與**配對碼名牌**（`/api/machines/*`）。
+
+#### MQTT 裝置（`/api/devices/*`）
+
+| 方法 | 路徑 | 說明 | 權限 |
+|------|------|------|------|
+| POST | `/api/devices/register` | `{deviceSn, productId, hardwareRevision, firmwareVersion, bootstrapSecret}` → `{deviceId, deviceSn, status, mqtt: {brokerHost, brokerPort, username, password, clientId}}`，並在 EMQX 建立帳號（`is_superuser: false`） | bootstrap secret |
+| POST | `/api/devices/login` | `{deviceSn, mqttUsername, mqttPassword}` → `{accessToken, tokenType, expiresIn: 3600}` | MQTT 帳密 |
+| POST | `/api/devices/verify` | → `{valid, deviceId, deviceSn, productId, status, scope, expiresAt}`。Token 無效或過期回 401、裝置停用回 403，兩者的 `valid` 都是 `false` | 裝置 Token |
+| POST | `/api/devices/{deviceId}/suspend` | `{reason, description?}` → `{deviceId, deviceSn, status, suspendedAt, reason}` | `club_admin` 以上（本分會） |
+| POST | `/api/devices/{deviceId}/reactivate` | 同上，回 `reactivatedAt` | 同上 |
+| POST | `/api/devices/{deviceId}/retire` | 同上，回 `retiredAt`、`credentialsRevoked` | 同上 |
+
+- `bootstrapSecret` = `HMAC-SHA256(key=DEVICE_BOOTSTRAP_KEY, message=deviceSn)` 的十六進位字串；金鑰直接用那 64 個字元（當文字，不解碼成 32 bytes）。算法只在 `_device_bootstrap_secret()` 一處。
+- 裝置遺失憑證時**再註冊一次**：同一個 `deviceId`，換新密碼，舊密碼與舊 Token 立刻失效。停用或除役的裝置會收到 403。
+- `reason` 是大寫代碼（`DEVICE_LOST`、`DAMAGED`…），連同說明、操作者寫進 `machine_events`。
+- 停用是在 EMQX 封鎖該帳號並踢下線，密碼保留，恢復後裝置不必重新註冊。除役會刪掉 EMQX 帳號，同一序號不能再註冊。
+- EMQX 沒有回應時回 502，資料庫不變更；重試是安全的。
+- 新註冊的裝置沒有分會：系統管理員在 `/machines` 指定分會，之後該分會的管理員就能綁定會員。裝置用同一把 Token 讀 `GET /api/machines/me/badge`；還沒綁定會員時回 404（繼續輪詢即可），停用時回 403。
+- 每台裝置能用哪些 topic，由 EMQX 的授權規則（ACL）決定，要在 EMQX 上設定；這裡不管。帳號與 clientId 都是 `nb-<deviceSn>`。
+
+#### 配對碼名牌（`/api/machines/*`）
+
 名牌本身沒有帳號，用自己的機台憑證（`mt_…`）；這把憑證**只能**打下面「名牌」三支，不能當會員登入用。管理端則是一般的登入 JWT。
 
 **名牌韌體流程**
@@ -1620,8 +1646,8 @@ DATABASE_URL=postgresql://user:pass@ep-xxx-pooler.../neondb?sslmode=require
 | GET  | `/api/machines/me/badge` | 名牌要顯示的內容（ETag） | 機台憑證 |
 | GET  | `/api/machines` | 機台列表；system_admin 可帶 `?club_id=`，不帶則列出全部分會 | `club_admin` 以上 |
 | POST | `/api/machines/pair` | `{code, username, name?, club_id?}` 用配對碼綁定本分會會員；system_admin 必須帶 `club_id` | `club_admin` 以上 |
-| PUT  | `/api/machines/{id}` | `{name?, username?, unbind?, status?}` 改名、換綁（不需重新配對）、解除綁定（撤銷憑證）、啟用／停用 | `club_admin` 以上（本分會） |
-| DELETE | `/api/machines/{id}` | 刪除機台 | `club_admin` 以上（本分會） |
+| PUT  | `/api/machines/{id}` | `{name?, username?, unbind?, status?}` 改名、換綁（不需重新配對）、解除綁定（撤銷憑證）、啟用／停用；system_admin 可用 `club_id` 指定所屬分會（會解除原綁定） | `club_admin` 以上（本分會） |
+| DELETE | `/api/machines/{id}` | 刪除機台；MQTT 裝置不能刪除，要用除役 | `club_admin` 以上（本分會） |
 
 規則：
 
@@ -1714,7 +1740,8 @@ CREATE TABLE agendas (
 | `club_social_accounts` | `0012` | 分會已連接的 FB 粉專／IG／Threads，長效 token 加密存，`expires_at` 用來提前警告；`(club_id, platform)` 唯一 |
 | `pathways`、`pathway_projects`、`pathway_required`、`pathway_electives` | `0013`、`0025` | Pathways 目錄，見「Pathways 路徑管理」 |
 | `oauth_codes` | `0015`、`0016` | MCP 授權碼（只存雜湊，5 分鐘） |
-| `machines`、`machine_pairings`、`machine_tokens` | `0020` | 電子名牌。`machines`：`serial`（唯一）、`club_id`、`bound_username`、`status`（`pending`／`active`／`disabled`）、`last_seen_at`；`machine_pairings`：配對中的配對碼與輪詢密鑰（只存雜湊，10 分鐘）；`machine_tokens`：名牌憑證（只存雜湊，可撤銷） |
+| `machines`、`machine_pairings`、`machine_tokens` | `0020` | 電子名牌。`machines`：`serial`（唯一）、`club_id`、`bound_username`、`status`（`pending`／`active`／`disabled`／`retired`）、`last_seen_at`，`0031` 起另有型號、硬體與韌體版本、`mqtt_username`、`mqtt_password_hash`、`credential_version`；`machine_pairings`：配對中的配對碼與輪詢密鑰（只存雜湊，10 分鐘）；`machine_tokens`：名牌憑證（只存雜湊，可撤銷） |
+| `machine_events` | `0031` | 機台停用、恢復、除役的紀錄：原因、說明、操作者、時間 |
 | `club_memberships` | `0019` | 多分會會籍：`username`、`club_id`、`role`（`club_admin`／`club_member`，在該分會的角色）。主鍵 `(username, club_id)`，刪帳號或分會時一併刪除。`users.club_id`／`users.role` 是主要分會的鏡像 |
 | `oauth_refresh_tokens` | `0015`、`0016`、`0018`、`0019` | MCP 的「授權」本身。`active_club_id`：`switch_club` 選的目前分會（空值＝主要分會）。`grant_id` 固定識別碼；`token_hash` 目前這把 refresh token 的雜湊（每次使用輪換）、`prev_token_hash` 上一把（用來偵測重複使用）；`client_name` 同意時的客戶端名稱、`revoked_at` 撤銷時間、`last_used_at` 最後使用時間、`expires_at` 閒置到期（60 天，每次使用往後延） |
 

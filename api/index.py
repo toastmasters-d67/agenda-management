@@ -16,9 +16,9 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Depends, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Any, Dict, List, Optional
 
 load_dotenv()
@@ -1922,6 +1922,7 @@ class MachineUpdateRequest(BaseModel):
     username: Optional[str] = None     # rebind to this member
     unbind:   bool = False
     status:   Optional[str] = None     # 'active' | 'disabled'
+    club_id:  Optional[int] = None     # system_admin only; moving clubs drops the binding
 
 
 @app.post("/api/machines/register")
@@ -1942,12 +1943,19 @@ def machine_register(req: MachineRegisterRequest):
             # never paired into any club.
             cur.execute("DELETE FROM machine_pairings WHERE expires_at < NOW()")
             cur.execute("DELETE FROM machines mc WHERE club_id IS NULL AND status = 'pending'"
+                        " AND mqtt_username IS NULL"
                         " AND created_at < NOW() - INTERVAL '1 day'"
                         " AND NOT EXISTS (SELECT 1 FROM machine_pairings p WHERE p.machine_id = mc.id)")
             cur.execute("INSERT INTO machines (serial) VALUES (%s)"
                         " ON CONFLICT (serial) DO UPDATE SET serial = EXCLUDED.serial"
-                        " RETURNING id", (serial,))
-            machine_id = cur.fetchone()[0]
+                        " RETURNING id, status, mqtt_username", (serial,))
+            machine_id, status, mqtt_username = cur.fetchone()
+            # A serial is no proof of identity: a device with its own
+            # credentials must not be taken over through this open endpoint.
+            if mqtt_username:
+                raise HTTPException(status_code=409, detail="此裝置請改用 /api/devices/register")
+            if status == "retired":
+                raise HTTPException(status_code=403, detail="此機台已除役")
             for _ in range(10):
                 code = "".join(secrets.choice(MACHINE_CODE_CHARS) for _ in range(MACHINE_CODE_LEN))
                 cur.execute("SELECT 1 FROM machine_pairings WHERE code_hash=%s", (_sha256(code),))
@@ -1995,7 +2003,10 @@ def machine_token(req: MachineTokenRequest):
 
 
 def get_current_machine(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
-    """The machine a badge token belongs to. Also records that it was seen."""
+    """The machine a badge token (either kind) belongs to. Also records that it was seen."""
+    if not credentials.credentials.startswith("mt_"):
+        d = _device_from_token(credentials.credentials)
+        return {"id": d["id"], "status": d["status"], "device": True}
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -2011,7 +2022,7 @@ def get_current_machine(credentials: HTTPAuthorizationCredentials = Depends(secu
             m = cur.fetchone()
     if not m:
         raise HTTPException(status_code=401, detail="機台憑證無效，請重新配對")
-    return {"id": m[0], "status": m[1]}
+    return {"id": m[0], "status": m[1], "device": False}
 
 
 @app.get("/api/machines/me/badge")
@@ -2019,7 +2030,8 @@ def machine_badge(request: Request, machine: dict = Depends(get_current_machine)
     """
     What the badge shows. 403 while disabled (keep polling — an admin may
     re-enable it); 401 once it is unbound, or its member has left the club
-    (register again to be re-paired).
+    (register again to be re-paired). A /api/devices badge gets 404 for that
+    instead: its token is fine, it only has to wait for a member.
     """
     if machine["status"] == "disabled":
         raise HTTPException(status_code=403, detail="此機台已停用")
@@ -2036,6 +2048,8 @@ def machine_badge(request: Request, machine: dict = Depends(get_current_machine)
                 (machine["id"],),
             )
             r = cur.fetchone()
+    if not r and machine["device"]:
+        raise HTTPException(status_code=404, detail="機台尚未綁定會員")
     if not r:
         raise HTTPException(status_code=401, detail="機台尚未綁定會員，請重新配對")
     body = json.dumps({
@@ -2086,7 +2100,8 @@ def list_machines(club_id: Optional[int] = Query(None),
                   user: dict = Depends(require_club_admin_or_above)):
     scope = _machine_club_scope(user, club_id)
     where, args = ("WHERE mc.club_id = %s", [scope]) if scope is not None else (
-        "WHERE mc.club_id IS NOT NULL", [])
+        # Registered devices show up before they have a club: someone has to assign one.
+        "WHERE (mc.club_id IS NOT NULL OR mc.mqtt_username IS NOT NULL)", [])
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -2094,10 +2109,14 @@ def list_machines(club_id: Optional[int] = Query(None),
                 "       u.name_zh, u.name_en, u.level, mc.status, mc.bound_by, mc.bound_at,"
                 "       mc.last_seen_at, mc.created_at,"
                 "       EXISTS (SELECT 1 FROM club_memberships m"
-                "               WHERE m.username = mc.bound_username AND m.club_id = mc.club_id)"
+                "               WHERE m.username = mc.bound_username AND m.club_id = mc.club_id),"
+                "       mc.product_id, mc.hardware_revision, mc.firmware_version,"
+                "       mc.mqtt_username IS NOT NULL, e.reason, e.description, e.created_at"
                 " FROM machines mc"
                 " LEFT JOIN clubs c ON c.id = mc.club_id"
                 " LEFT JOIN users u ON u.username = mc.bound_username"
+                " LEFT JOIN LATERAL (SELECT reason, description, created_at FROM machine_events"
+                "                    WHERE machine_id = mc.id ORDER BY id DESC LIMIT 1) e ON TRUE"
                 f" {where} ORDER BY c.name, mc.name NULLS LAST, mc.id",
                 args,
             )
@@ -2109,6 +2128,11 @@ def list_machines(club_id: Optional[int] = Query(None),
         "lastSeenAt": _iso(r[12]), "createdAt": _iso(r[13]),
         # False when the member has since left the club: the badge shows nothing.
         "bindingValid": bool(r[5]) and r[14],
+        "productId": r[15] or "", "hardwareRevision": r[16] or "", "firmwareVersion": r[17] or "",
+        # True: registered through /api/devices, with an MQTT account of its own.
+        "isDevice": r[18],
+        # The last suspend / reactivate / retire.
+        "statusReason": r[19] or "", "statusNote": r[20] or "", "statusAt": _iso(r[21]),
     } for r in rows]
 
 
@@ -2135,7 +2159,7 @@ def pair_machine(req: MachinePairRequest, user: dict = Depends(require_club_admi
                 raise HTTPException(status_code=404, detail="配對碼錯誤或已過期，請確認名牌上顯示的配對碼")
             machine_id, old_club, status, serial = row
             if status == "disabled":
-                raise HTTPException(status_code=400, detail="此機台已停用，請先在列表中啟用")
+                raise HTTPException(status_code=400, detail="此機台已停用，請先在列表中恢復使用")
             # A badge still bound in another club stays theirs until they let go.
             if (user["role"] != "system_admin" and old_club is not None
                     and old_club != club_id and status == "active"):
@@ -2166,6 +2190,17 @@ def update_machine(machine_id: int, req: MachineUpdateRequest,
     with get_db() as conn:
         with conn.cursor() as cur:
             club_id, bound, status = _load_machine_for(cur, machine_id, user)
+            if status == "retired":
+                raise HTTPException(status_code=409, detail="此機台已除役，無法再變更")
+            if req.club_id is not None and req.club_id != club_id:
+                if user["role"] != "system_admin":
+                    raise HTTPException(status_code=403, detail="只有系統管理員可以指定機台所屬分會")
+                cur.execute("SELECT 1 FROM clubs WHERE id=%s", (req.club_id,))
+                if not cur.fetchone():
+                    raise HTTPException(status_code=400, detail="找不到此分會")
+                cur.execute("UPDATE machines SET club_id=%s, bound_username=NULL, bound_by=NULL,"
+                            " bound_at=NULL WHERE id=%s", (req.club_id, machine_id))
+                club_id, bound = req.club_id, None
             if req.name is not None:
                 cur.execute("UPDATE machines SET name=%s WHERE id=%s",
                             (req.name.strip()[:100] or None, machine_id))
@@ -2188,7 +2223,12 @@ def update_machine(machine_id: int, req: MachineUpdateRequest,
                 new_status = "pending"
             elif new_status == "pending" and bound:
                 new_status = "active"
-            cur.execute("UPDATE machines SET status=%s WHERE id=%s", (new_status, machine_id))
+            if (new_status == "disabled") != (status == "disabled"):
+                _change_lifecycle(cur, machine_id,
+                                  "suspend" if new_status == "disabled" else "reactivate",
+                                  "ADMIN_ACTION", None, user["username"])
+            else:
+                cur.execute("UPDATE machines SET status=%s WHERE id=%s", (new_status, machine_id))
     return {"ok": True, "status": new_status}
 
 
@@ -2197,8 +2237,267 @@ def delete_machine(machine_id: int, user: dict = Depends(require_club_admin_or_a
     with get_db() as conn:
         with conn.cursor() as cur:
             _load_machine_for(cur, machine_id, user)
+            cur.execute("SELECT mqtt_username FROM machines WHERE id=%s", (machine_id,))
+            if cur.fetchone()[0]:
+                # Deleting would leave its MQTT account behind, and let a
+                # retired device register again.
+                raise HTTPException(status_code=400, detail="這台裝置有自己的 MQTT 帳號，不能刪除，請改用「除役」")
             cur.execute("DELETE FROM machines WHERE id=%s", (machine_id,))
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ devices (MQTT 名牌)
+# Badges that follow the device-platform protocol. They are rows of `machines`
+# too (see migration 0031), so one 機台管理 page manages both kinds. Flow:
+#   register (bootstrap secret) → an MQTT account of its own, made in EMQX
+#   login    (that account)     → a one-hour access token (JWT)
+#   verify                      → what the Log Server asks about such a token
+# suspend / reactivate / retire are for admins, within the clubs they manage.
+#
+# EMQX is changed last, inside the database transaction: if it refuses or is
+# down, nothing is recorded here, and every call to it is safe to repeat.
+
+DEVICE_TOKEN_TTL = 3600            # seconds
+DEVICE_SCOPES = ["logs:upload"]
+_DEVICE_SN_RE = re.compile(r"[A-Za-z0-9:_-]{1,64}")      # it goes into MQTT names: no / + #
+_DEVICE_ACTIONS = {                # action → (new API status, timestamp field)
+    "suspend":    ("SUSPENDED", "suspendedAt"),
+    "reactivate": ("ACTIVE",    "reactivatedAt"),
+    "retire":     ("RETIRED",   "retiredAt"),
+}
+
+
+class DeviceRegisterRequest(BaseModel):
+    deviceSn:         str
+    productId:        str = Field(min_length=1, max_length=64)
+    hardwareRevision: str = Field(min_length=1, max_length=32)
+    firmwareVersion:  str = Field(min_length=1, max_length=32)
+    bootstrapSecret:  str
+
+
+class DeviceLoginRequest(BaseModel):
+    deviceSn:     str
+    mqttUsername: str
+    mqttPassword: str
+
+
+class DeviceLifecycleRequest(BaseModel):
+    reason:      str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,49}$")
+    description: Optional[str] = Field(None, max_length=500)
+
+
+def _device_bootstrap_secret(sn: str) -> str:
+    """HMAC-SHA256 of the serial, keyed with the 64-character string shared with the firmware (as text, not decoded); hex."""
+    import hashlib
+    key = os.getenv("DEVICE_BOOTSTRAP_KEY", "")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", key):
+        raise HTTPException(status_code=503, detail="DEVICE_BOOTSTRAP_KEY 未設定或不是 64 個十六進位字元")
+    return hmac.new(key.encode(), sn.encode(), hashlib.sha256).hexdigest()
+
+
+def _same(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode(), b.encode())
+
+
+def _device_token_key() -> str:
+    # Its own key, derived from JWT_SECRET: a device token can never pass as a
+    # member's login, nor the other way round.
+    import hashlib
+    return hmac.new(JWT_SECRET.encode(), b"device-access-token", hashlib.sha256).hexdigest()
+
+
+def _device_status(status: str) -> str:
+    return {"disabled": "SUSPENDED", "retired": "RETIRED"}.get(status, "ACTIVE")
+
+
+def _utc_iso(ts: datetime) -> str:
+    return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@contextmanager
+def _emqx_errors():
+    from api import _emqx
+    try:
+        yield
+    except _emqx.EmqxError as e:
+        print(f"[devices] EMQX: {e}")
+        raise HTTPException(status_code=502, detail="MQTT 伺服器（EMQX）沒有回應或拒絕要求，操作沒有完成，請再試一次")
+
+
+@app.post("/api/devices/register")
+def device_register(req: DeviceRegisterRequest):
+    """
+    Called by the device when it holds no MQTT credentials. A serial that is
+    already registered is a recovery: same device, new password, the old
+    password and access tokens stop working.
+    """
+    import secrets
+    from api import _emqx
+    if not _DEVICE_SN_RE.fullmatch(req.deviceSn):
+        raise HTTPException(status_code=400, detail="deviceSn 格式不正確")
+    if not _same(_device_bootstrap_secret(req.deviceSn), req.bootstrapSecret.lower()):
+        raise HTTPException(status_code=401, detail="bootstrapSecret 不正確")
+    host = os.getenv("MQTT_BROKER_HOST", "")
+    if not host or not _emqx.configured():
+        raise HTTPException(status_code=503, detail="MQTT 伺服器未設定（MQTT_BROKER_HOST、EMQX_API_*）")
+    username, password = f"nb-{req.deviceSn}", secrets.token_urlsafe(32)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            # The upsert also locks the row until EMQX has answered.
+            cur.execute(
+                "INSERT INTO machines (serial, product_id, hardware_revision, firmware_version)"
+                " VALUES (%s, %s, %s, %s) ON CONFLICT (serial) DO UPDATE SET"
+                "   product_id = EXCLUDED.product_id, hardware_revision = EXCLUDED.hardware_revision,"
+                "   firmware_version = EXCLUDED.firmware_version"
+                " RETURNING id, status, credential_version",
+                (req.deviceSn, req.productId, req.hardwareRevision, req.firmwareVersion))
+            device_id, status, version = cur.fetchone()
+            if _device_status(status) != "ACTIVE":
+                raise HTTPException(status_code=403, detail="此裝置已停用或除役")
+            cur.execute("UPDATE machines SET mqtt_username=%s, mqtt_password_hash=%s,"
+                        " credential_version = credential_version + 1, last_seen_at = NOW() WHERE id=%s",
+                        (username, _sha256(password), device_id))
+            # Left over if this badge used to run the pairing-code firmware.
+            cur.execute("DELETE FROM machine_pairings WHERE machine_id=%s", (device_id,))
+            cur.execute("UPDATE machine_tokens SET revoked_at = NOW()"
+                        " WHERE machine_id=%s AND revoked_at IS NULL", (device_id,))
+            with _emqx_errors():
+                _emqx.set_user(username, password)
+                if version:
+                    _emqx.kick(username)
+    return {"deviceId": str(device_id), "deviceSn": req.deviceSn, "status": "ACTIVE",
+            "mqtt": {"brokerHost": host, "brokerPort": int(os.getenv("MQTT_BROKER_PORT") or 8883),
+                     "username": username, "password": password, "clientId": username}}
+
+
+@app.post("/api/devices/login")
+def device_login(req: DeviceLoginRequest):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE machines SET last_seen_at = NOW()"
+                        " WHERE serial=%s AND mqtt_username=%s AND mqtt_password_hash=%s"
+                        " RETURNING id, status, credential_version",
+                        (req.deviceSn, req.mqttUsername, _sha256(req.mqttPassword)))
+            row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=401, detail="裝置憑證不正確")
+    if _device_status(row[1]) != "ACTIVE":
+        raise HTTPException(status_code=403, detail="此裝置已停用")
+    now = int(time.time())
+    token = jwt.encode({"sub": str(row[0]), "ver": row[2], "scope": DEVICE_SCOPES,
+                        "iat": now, "exp": now + DEVICE_TOKEN_TTL},
+                       _device_token_key(), algorithm=JWT_ALGORITHM)
+    return {"accessToken": token, "tokenType": "Bearer", "expiresIn": DEVICE_TOKEN_TTL}
+
+
+def _device_from_token(token: str) -> dict:
+    """The device a login token belongs to, whatever its status; 401 if the token is no good."""
+    try:
+        claims = jwt.decode(token, _device_token_key(), algorithms=[JWT_ALGORITHM])
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="裝置 Token 無效或已過期，請重新登入")
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE machines SET last_seen_at = NOW() WHERE id=%s AND credential_version=%s"
+                        " RETURNING id, serial, product_id, status", (int(claims["sub"]), claims["ver"]))
+            row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=401, detail="裝置 Token 無效或已過期，請重新登入")
+    return {"id": row[0], "serial": row[1], "product_id": row[2], "status": row[3], "claims": claims}
+
+
+@app.post("/api/devices/verify")
+def device_verify(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    """
+    200 only for a token that may be used. 401 (bad or expired) and 403
+    (suspended or retired) also say {"valid": false}, so a caller that looks
+    at the status alone and one that looks at the body alone are both right.
+    """
+    try:
+        d = _device_from_token(credentials.credentials)
+    except HTTPException as e:
+        return JSONResponse({"valid": False, "detail": e.detail}, status_code=e.status_code)
+    status = _device_status(d["status"])
+    valid = status == "ACTIVE"
+    return JSONResponse({
+        "valid": valid, "deviceId": str(d["id"]), "deviceSn": d["serial"], "productId": d["product_id"],
+        "status": status, "scope": d["claims"]["scope"],
+        "expiresAt": _utc_iso(datetime.fromtimestamp(d["claims"]["exp"], timezone.utc)),
+    }, status_code=200 if valid else 403)
+
+
+def _change_lifecycle(cur, machine_id: int, action: str, reason: str,
+                      description: Optional[str], actor: str) -> tuple:
+    """
+    Suspend, reactivate or retire, for either kind of badge. Returns (serial,
+    when). Permission is the caller's to check. Call it last in a transaction.
+    """
+    cur.execute("SELECT serial, status, bound_username, mqtt_username FROM machines"
+                " WHERE id=%s FOR UPDATE", (machine_id,))
+    serial, status, bound, mqtt_username = cur.fetchone()
+    if status == "retired":
+        raise HTTPException(status_code=409, detail="此機台已除役，無法再變更")
+    if action == "suspend" and status == "disabled":
+        raise HTTPException(status_code=409, detail="此機台已經是停用狀態")
+    if action == "reactivate" and status != "disabled":
+        raise HTTPException(status_code=409, detail="此機台不是停用狀態，不需要恢復")
+    new = {"suspend": "disabled", "retire": "retired",
+           "reactivate": "active" if bound else "pending"}[action]
+    cur.execute("UPDATE machines SET status=%s WHERE id=%s", (new, machine_id))
+    if action == "retire":
+        cur.execute("UPDATE machines SET mqtt_password_hash=NULL,"
+                    " credential_version = credential_version + 1 WHERE id=%s", (machine_id,))
+        cur.execute("DELETE FROM machine_pairings WHERE machine_id=%s", (machine_id,))
+        cur.execute("UPDATE machine_tokens SET revoked_at = NOW()"
+                    " WHERE machine_id=%s AND revoked_at IS NULL", (machine_id,))
+    cur.execute("INSERT INTO machine_events (machine_id, action, reason, description, actor)"
+                " VALUES (%s, %s, %s, %s, %s) RETURNING created_at",
+                (machine_id, action, reason, (description or "").strip() or None, actor))
+    at = cur.fetchone()[0]
+    if mqtt_username:
+        from api import _emqx
+        with _emqx_errors():
+            if action == "reactivate":
+                _emqx.unban(mqtt_username)
+            else:
+                if action == "suspend":
+                    _emqx.ban(mqtt_username, reason)
+                else:
+                    _emqx.delete_user(mqtt_username)
+                _emqx.kick(mqtt_username)
+    return serial, at
+
+
+def _device_lifecycle(device_id: str, action: str, req: DeviceLifecycleRequest, user: dict) -> dict:
+    if not re.fullmatch(r"[0-9]{1,9}", device_id):
+        raise HTTPException(status_code=404, detail="找不到此機台或無權限")
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            _load_machine_for(cur, int(device_id), user)
+            serial, at = _change_lifecycle(cur, int(device_id), action, req.reason,
+                                           req.description, user["username"])
+    status, at_field = _DEVICE_ACTIONS[action]
+    return {"deviceId": device_id, "deviceSn": serial, "status": status,
+            at_field: _utc_iso(at), "reason": req.reason}
+
+
+@app.post("/api/devices/{device_id}/suspend")
+def suspend_device(device_id: str, req: DeviceLifecycleRequest,
+                   user: dict = Depends(require_club_admin_or_above)):
+    return _device_lifecycle(device_id, "suspend", req, user)
+
+
+@app.post("/api/devices/{device_id}/reactivate")
+def reactivate_device(device_id: str, req: DeviceLifecycleRequest,
+                      user: dict = Depends(require_club_admin_or_above)):
+    return _device_lifecycle(device_id, "reactivate", req, user)
+
+
+@app.post("/api/devices/{device_id}/retire")
+def retire_device(device_id: str, req: DeviceLifecycleRequest,
+                  user: dict = Depends(require_club_admin_or_above)):
+    # All or nothing: had revoking failed, this would have been an error.
+    return {**_device_lifecycle(device_id, "retire", req, user), "credentialsRevoked": True}
 
 
 # ------------------------------------------------------------------ upload
