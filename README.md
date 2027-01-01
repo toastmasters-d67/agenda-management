@@ -1625,7 +1625,7 @@ DATABASE_URL=postgresql://user:pass@ep-xxx-pooler.../neondb?sslmode=require
 | POST | `/api/devices/{deviceId}/profile/resend` | 把目前內容再送一次（同版次、新 operationId） | 同上 |
 | GET  | `/api/badge/me` | 自己名牌的內容與狀態；沒有名牌時 `{"badge": null}` | 已登入 |
 | PUT  | `/api/badge/me` | `{revision?, profile: {name, jobTitle?, organization?, organizationUnit?, role?, logoUrl?}}`，整份取代 → 202 `{operationId, deviceId, revision, status}`；版次過時回 409 | 已登入 |
-| POST | `/api/command` | `{requestId, activityId, groupId?, commandType: "HIGHLIGHT_BADGE", parameters: {durationMs, intervalMs}}` → 202 `{commandId, participantId, deviceId, status}` | `club_admin` 以上（該活動的分會） |
+| POST | `/api/command` | `{requestId, activityId, groupId?, commandType: "HIGHLIGHT_BADGE", parameters: {durationMs, intervalMs}}` → 202 `{commandId, participantId, deviceId, status}` | `club_admin` 以上（該活動的分會；跨分會活動限 `system_admin`） |
 
 時間都是 Unix 秒。MQTT 送不出去時回 `{"error": {"code": …}, "detail": …}`：409 `MQTT_NO_SUBSCRIBERS`、502 `MQTT_REJECTED`、503 `MQTT_UNAVAILABLE`、504 `MQTT_PUBACK_TIMEOUT`。
 
@@ -1653,14 +1653,14 @@ DATABASE_URL=postgresql://user:pass@ep-xxx-pooler.../neondb?sslmode=require
 | 後端的權限 | 發佈 `v1/products/name-badge/devices/+/config/set`（要能 retain）、`…/commands/request`；訂閱 `…/+/config/ack`、`…/+/commands/result`、`device/+/report` |
 | 憑證 | EC 金鑰要用具名曲線（`prime256v1`），OpenSSL 3 不接受寫明曲線參數的憑證。`emqx.crt` 的 SAN 要同時有對外主機名與 `MQTT_PLATFORM_HOST` |
 
-活動 API（都要 `club_admin` 以上、限自己分會；`activityId` 是 `ACT-…`、`groupId` 是 `G-…`、`participantId` 是 `P-…`）：
+活動 API（都要 `club_admin` 以上、限自己分會。沒有分會的活動是**跨分會活動**，例如年會：各分會的會員都能加入，只有 `system_admin` 能建立和管理；`activityId` 是 `ACT-…`、`groupId` 是 `G-…`、`participantId` 是 `P-…`）：
 
 | 方法 | 路徑 | 說明 |
 |------|------|------|
-| GET／POST | `/api/activities` | 列表；新增 `{name, club_id?}` |
+| GET／POST | `/api/activities` | 列表；新增 `{name, club_id?}`（`system_admin` 不帶 `club_id` 就是跨分會活動） |
 | GET／PUT／DELETE | `/api/activities/{id}` | 內容（組別、參加者與能不能抽、最近 20 次抽選）；改 `{name?, status?}`；刪除 |
 | POST | `/api/activities/{id}/groups` | `{name, parentId?}`；`PUT`／`DELETE …/groups/{gid}` 改名、刪除（子組一起刪，組員留在活動） |
-| POST／PUT | `/api/activities/{id}/participants` | 加入 `{usernames, groupId?}`（限本分會會員）；報到或換組 `{participantIds, checkedIn?, groupId?}` |
+| POST／PUT | `/api/activities/{id}/participants` | 加入 `{usernames, groupId?}`（限本分會會員；跨分會活動是任何分會的會員）；報到或換組 `{participantIds, checkedIn?, groupId?}` |
 | DELETE | `/api/activities/{id}/participants/{pid}` | 移出活動 |
 
 #### 配對碼名牌（`/api/machines/*`）
@@ -1786,7 +1786,7 @@ CREATE TABLE agendas (
 | `machines`、`machine_pairings`、`machine_tokens` | `0020` | 電子名牌。`machines`：`serial`（唯一）、`club_id`、`bound_username`、`status`（`pending`／`active`／`disabled`／`retired`）、`last_seen_at`，`0031`／`0032` 起另有型號、硬體與韌體版本、零件規格，以及 MQTT 名牌用的 `device_uuid`（公開的 deviceId，有值就是 MQTT 名牌）、`assignment_id`（這次配戴）、`profile`／`profile_revision`（要顯示的內容與版次）、`last_report`／`reported_at`；`machine_pairings`：配對中的配對碼與輪詢密鑰（只存雜湊，10 分鐘）；`machine_tokens`：名牌憑證（只存雜湊，可撤銷） |
 | `machine_events` | `0031` | 機台停用、恢復、除役的紀錄：原因、說明、操作者、時間 |
 | `machine_operations` | `0032` | 每次送給名牌的 `REGISTER`／`PROFILE_UPDATE`：operationId、狀態、錯誤代碼、期限 |
-| `activities`、`activity_groups`、`activity_participants` | `0032` | 活動（`DRAFT`／`ACTIVE`／`FINISHED`）、多層組別、參加者與報到時間 |
+| `activities`、`activity_groups`、`activity_participants` | `0032` | 活動（`DRAFT`／`ACTIVE`／`FINISHED`）、多層組別、參加者與報到時間。`club_id` 是 NULL 表示跨分會（`0033`） |
 | `badge_commands` | `0032` | 每次抽人亮燈：抽到誰、哪台名牌、狀態。`(activity_id, request_id)` 唯一，重送不會重抽 |
 | `club_memberships` | `0019` | 多分會會籍：`username`、`club_id`、`role`（`club_admin`／`club_member`，在該分會的角色）。主鍵 `(username, club_id)`，刪帳號或分會時一併刪除。`users.club_id`／`users.role` 是主要分會的鏡像 |
 | `oauth_refresh_tokens` | `0015`、`0016`、`0018`、`0019` | MCP 的「授權」本身。`active_club_id`：`switch_club` 選的目前分會（空值＝主要分會）。`grant_id` 固定識別碼；`token_hash` 目前這把 refresh token 的雜湊（每次使用輪換）、`prev_token_hash` 上一把（用來偵測重複使用）；`client_name` 同意時的客戶端名稱、`revoked_at` 撤銷時間、`last_used_at` 最後使用時間、`expires_at` 閒置到期（60 天，每次使用往後延） |

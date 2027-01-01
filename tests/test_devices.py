@@ -679,6 +679,39 @@ def test_expired_and_cancelled_commands(env, act):
     assert act.last("FAILED")["errorCode"] == "ASSIGNMENT_CHANGED"
 
 
+def test_cross_club_activity(env):
+    """A conference: any club's members, managed by system admins only."""
+    b = env.Badge().worn_by("mem")
+    aid = env.req("POST", "/activities", "sys", name="年會").json()["activityId"]
+    path = f"/activities/{aid}"
+    names = [f"{n}_{env.tag}" for n in ("mem", "other")]
+    assert env.req("POST", f"{path}/participants", "sys", usernames=names).json() == {"added": 2}
+    env.sql("DELETE FROM club_memberships WHERE username=%s", f"mem3_{env.tag}")
+    r = env.req("POST", f"{path}/participants", "sys", usernames=[f"mem3_{env.tag}"])
+    assert r.status_code == 400 and "任何分會" in r.json()["detail"]
+    got = env.req("GET", path, "sys").json()
+    assert got["clubId"] is None
+    assert [p["clubNames"] for p in got["participants"]] == [f"Dev a {env.tag}", f"Dev b {env.tag}"]
+    for who in ("adm", "other"):                                   # a participant's club admin does not manage it
+        assert env.req("GET", path, who).status_code == 404 and env.req("DELETE", path, who).status_code == 404
+        assert aid not in [a["activityId"] for a in env.req("GET", "/activities", who).json()]
+    mine = env.req("POST", "/activities", "adm", name="例會", club_id=None).json()["activityId"]
+    assert env.req("GET", f"/activities/{mine}", "adm").json()["clubId"] == env.club
+    row = next(a for a in env.req("GET", "/activities", "sys").json() if a["activityId"] == aid)
+    assert row["clubName"] is None and row["participants"] == 2
+    assert aid not in [a["activityId"] for a in env.req("GET", f"/activities?club_id={env.club}", "sys").json()]
+
+    env.req("PUT", path, "sys", status="ACTIVE")
+    env.req("PUT", f"{path}/participants", "sys", participantIds=[p["participantId"] for p in got["participants"]],
+            checkedIn=True)
+    draw = dict(requestId="R1", activityId=aid, commandType="HIGHLIGHT_BADGE",
+                parameters={"durationMs": 10000, "intervalMs": 250})
+    assert env.req("POST", "/command", "adm", **draw).status_code == 404
+    assert env.req("POST", "/command", "sys", **draw).status_code == 202
+    assert b.next()["commandType"] == "HIGHLIGHT_BADGE"
+    assert env.req("DELETE", path, "sys").status_code == 200
+
+
 def test_activity_management(env, act):
     assert env.req("GET", act.path, "other").status_code == 404 and env.req("GET", act.path, "mem").status_code == 403
     row = env.req("GET", "/activities", "adm").json()[0]

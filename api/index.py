@@ -3140,7 +3140,7 @@ def _unpub(kind: str, value: str) -> int:
 
 class ActivityCreateRequest(BaseModel):
     name:    str = Field(min_length=1, max_length=100)
-    club_id: Optional[int] = None      # system_admin only
+    club_id: Optional[int] = None      # system_admin only; without one it is open to every club
 
 
 class ActivityUpdateRequest(BaseModel):
@@ -3154,12 +3154,12 @@ class GroupRequest(BaseModel):
 
 
 class ParticipantsAddRequest(BaseModel):
-    usernames: List[str] = Field(min_length=1, max_length=500)
+    usernames: List[str] = Field(min_length=1, max_length=5000)
     groupId:   Optional[str] = None
 
 
 class ParticipantsUpdateRequest(BaseModel):
-    participantIds: List[str] = Field(min_length=1, max_length=500)
+    participantIds: List[str] = Field(min_length=1, max_length=5000)
     checkedIn:      Optional[bool] = None
     groupId:        Optional[str] = None     # sent as null: out of every group
 
@@ -3178,10 +3178,11 @@ class BadgeCommandRequest(BaseModel):
 
 
 def _load_activity(cur, activity_id: str, user: dict, editing: bool = False) -> tuple:
-    """(id, club_id, name, status) of an activity this admin may manage."""
+    """(id, club_id, name, status) of an activity this admin may manage. club_id None: open to
+    every club, and only system admins manage it."""
     cur.execute("SELECT id, club_id, name, status FROM activities WHERE id=%s", (_unpub("activity", activity_id),))
     row = cur.fetchone()
-    if not row or (user["role"] != "system_admin" and row[1] != user["club_id"]):
+    if not row or (user["role"] != "system_admin" and (row[1] is None or row[1] != user["club_id"])):
         raise HTTPException(status_code=404, detail="找不到此活動或無權限")
     if editing and row[3] == "FINISHED":
         raise HTTPException(status_code=409, detail="活動已結束，要修改請先重新開始")
@@ -3209,7 +3210,9 @@ def _participants(cur, aid: int) -> list:
     """Everyone in the activity; `problem` is why a draw would pass them over, None if it would not."""
     cur.execute("SELECT p.id, p.username, u.name_zh, u.name_en, p.group_id, p.checked_in_at, mc.id, mc.name, mc.serial,"
                 "       mc.status, mc.assignment_id, mc.last_seen_at > NOW() - %s * INTERVAL '1 second',"
-                "       reg.status, upd.status"
+                "       reg.status, upd.status,"
+                "       (SELECT string_agg(c.name, '、' ORDER BY lower(c.name)) FROM club_memberships m"
+                "         JOIN clubs c ON c.id = m.club_id WHERE m.username = p.username)"
                 " FROM activity_participants p JOIN users u USING (username)"
                 " LEFT JOIN LATERAL (SELECT mc.* FROM machines mc WHERE mc.bound_username = p.username AND "
                 + _CURRENT_BADGE_SQL + ") mc ON TRUE" + _BADGE_STATE_SQL +
@@ -3221,7 +3224,7 @@ def _participants(cur, aid: int) -> list:
                    else "OFFLINE" if not r[11] else "PROFILE_NOT_SHOWN" if r[13] != "APPLIED" else None)
         out.append({"id": r[0], "username": r[1], "nameZh": r[2] or "", "nameEn": r[3] or "", "groupId": r[4],
                     "checkedInAt": r[5], "machineId": r[6], "badge": (r[7] or r[8]) if r[6] else None,
-                    "assignmentId": r[10], "problem": problem})
+                    "assignmentId": r[10], "problem": problem, "clubNames": r[14] or ""})
     return out
 
 
@@ -3231,7 +3234,7 @@ def list_activities(club_id: Optional[int] = Query(None), user: dict = Depends(r
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT a.id, a.name, a.status, a.created_at, c.name, COUNT(p.id), COUNT(p.checked_in_at)"
-                        " FROM activities a JOIN clubs c ON c.id = a.club_id"
+                        " FROM activities a LEFT JOIN clubs c ON c.id = a.club_id"
                         " LEFT JOIN activity_participants p ON p.activity_id = a.id"
                         " WHERE %s::int IS NULL OR a.club_id = %s GROUP BY a.id, c.name ORDER BY a.id DESC",
                         (scope, scope))
@@ -3241,14 +3244,13 @@ def list_activities(club_id: Optional[int] = Query(None), user: dict = Depends(r
 
 @app.post("/api/activities", status_code=201)
 def create_activity(req: ActivityCreateRequest, user: dict = Depends(require_club_admin_or_above)):
-    club_id = _machine_club_scope(user, req.club_id)
-    if club_id is None:
-        raise HTTPException(status_code=400, detail="請先選擇分會")
+    club_id = _machine_club_scope(user, req.club_id)     # None only for a system admin: every club
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM clubs WHERE id=%s", (club_id,))
-            if not cur.fetchone():
-                raise HTTPException(status_code=400, detail="找不到此分會")
+            if club_id is not None:
+                cur.execute("SELECT 1 FROM clubs WHERE id=%s", (club_id,))
+                if not cur.fetchone():
+                    raise HTTPException(status_code=400, detail="找不到此分會")
             cur.execute("INSERT INTO activities (club_id, name, created_by) VALUES (%s, %s, %s) RETURNING id",
                         (club_id, _clean_name(req.name), user["username"]))
             return {"activityId": _pub("activity", cur.fetchone()[0])}
@@ -3264,7 +3266,7 @@ def get_activity(activity_id: str, user: dict = Depends(require_club_admin_or_ab
                       for g in cur.fetchall()]
             people = [{"participantId": _pub("participant", p["id"]), "groupId": _pub("group", p["groupId"]),
                        "checkedInAt": _iso(p["checkedInAt"]),
-                       **{k: p[k] for k in ("username", "nameZh", "nameEn", "badge", "problem")}}
+                       **{k: p[k] for k in ("username", "nameZh", "nameEn", "clubNames", "badge", "problem")}}
                       for p in _participants(cur, aid)]
             cur.execute("SELECT b.command_id, b.participant_id, b.username, u.name_zh, u.name_en, b.group_id, g.name,"
                         "       b.status, b.error_code, b.created_at"
@@ -3331,18 +3333,19 @@ def delete_group(activity_id: str, group_id: str, user: dict = Depends(require_c
 @app.post("/api/activities/{activity_id}/participants")
 def add_participants(activity_id: str, req: ParticipantsAddRequest,
                      user: dict = Depends(require_club_admin_or_above)):
-    """Members of the activity's club. Anyone already in it is left as they are."""
+    """Members of the activity's club, or of any club. Anyone already in it is left as they are."""
     names = list(dict.fromkeys(req.usernames))
     with get_db() as conn:
         with conn.cursor() as cur:
             aid, club_id, _, _ = _load_activity(cur, activity_id, user, editing=True)
             gid = _load_group(cur, aid, req.groupId)
             cur.execute("SELECT m.username FROM club_memberships m JOIN users u USING (username)"
-                        " WHERE m.club_id=%s AND u.status <> 'pending' AND m.username = ANY(%s)", (club_id, names))
+                        " WHERE (%s::int IS NULL OR m.club_id=%s) AND u.status <> 'pending'"
+                        "   AND m.username = ANY(%s)", (club_id, club_id, names))
             known = {r[0] for r in cur.fetchall()}
             unknown = [n for n in names if n not in known]
             if unknown:
-                raise HTTPException(status_code=400, detail="這些人不是本分會的會員：" + "、".join(unknown[:10]))
+                raise HTTPException(status_code=400, detail=("這些人不是任何分會的會員：" if club_id is None else "這些人不是本分會的會員：") + "、".join(unknown[:10]))
             psycopg2.extras.execute_values(
                 cur, "INSERT INTO activity_participants (activity_id, username, group_id) VALUES %s"
                      " ON CONFLICT (activity_id, username) DO NOTHING RETURNING id",

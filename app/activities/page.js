@@ -11,6 +11,7 @@ import './activities.css';
 
 // 活動抽人 — an activity's groups and participants, check-in, and the draw that
 // lights up one random participant's MQTT name badge. Club admins and above.
+// An activity without a club (clubId null) is open to every club; system admins only.
 const STATUS = { DRAFT: '尚未開始', ACTIVE: '進行中', FINISHED: '已結束' };
 const STATUS_CLASS = { DRAFT: 'pending', ACTIVE: 'active', FINISHED: 'retired' };
 const personName = (p) => [p.nameZh, p.nameEn].filter(Boolean).join(' ') || p.username;
@@ -87,8 +88,9 @@ export default function ActivitiesPage() {
               <form className="act-bar" onSubmit={create}>
                 <input className="search-input" value={newName} maxLength={100} required placeholder="新活動名稱，例如 一月聯合例會"
                        aria-label="新活動名稱" onChange={(e) => setNewName(e.target.value)} />
-                <button className="btn-add">新增活動</button>
+                <button className="btn-add">{isSystem && !clubId ? '新增跨分會活動' : '新增活動'}</button>
               </form>
+              {isSystem && <div className="act-hint">{clubId ? '這個分會的活動：只有該分會的會員能加入，分會管理員也能管理。' : '沒有選分會：各分會的會員都能加入，由系統管理員管理。要建立單一分會的活動，請先在上面選分會。'}</div>}
               <div className="form-msg is-error" role="alert">{error}</div>
               <div className="table-card">
                 {!list ? <div className="loading-spinner"><div className="spinner" /></div>
@@ -99,7 +101,7 @@ export default function ActivitiesPage() {
                         <tbody>
                           {list.map((a) => (
                             <tr key={a.activityId}>
-                              <td><div className="mc-name-zh">{a.name}</div>{isSystem && !clubId && <div className="mc-name-en">{a.clubName}</div>}</td>
+                              <td><div className="mc-name-zh">{a.name}</div>{isSystem && !clubId && <div className="mc-name-en">{a.clubName || '跨分會'}</div>}</td>
                               <td><span className={`status-badge ${STATUS_CLASS[a.status]}`}>{STATUS[a.status]}</span></td>
                               <td>{a.checkedIn} / {a.participants} 人</td>
                               <td className="td-actions"><button className="btn-edit-row" onClick={() => setOpenId(a.activityId)}>開啟</button></td>
@@ -152,7 +154,7 @@ function Activity({ id, isSystem, onBack }) {
 
   const finished = act.status === 'FINISHED';
   const q = filter.trim().toLowerCase();
-  const shown = act.participants.filter((p) => !q || `${personName(p)} ${p.username}`.toLowerCase().includes(q));
+  const shown = act.participants.filter((p) => !q || `${personName(p)} ${p.username} ${act.clubId ? '' : p.clubNames}`.toLowerCase().includes(q));
   const ids = (list) => list.map((p) => p.participantId);
   const notIn = shown.filter((p) => !p.checkedInAt);
 
@@ -175,6 +177,7 @@ function Activity({ id, isSystem, onBack }) {
         <button className="btn-lifecycle" onClick={onBack}>← 所有活動</button>
         <h2>{act.name}</h2>
         <span className={`status-badge ${STATUS_CLASS[act.status]}`}>{STATUS[act.status]}</span>
+        {!act.clubId && <span className="mc-muted">跨分會</span>}
         <span className="act-spacer" />
         {act.status !== 'ACTIVE' && <button className="btn-add" onClick={() => change('', 'PUT', { status: 'ACTIVE' })}>{finished ? '重新開始' : '開始活動'}</button>}
         {act.status === 'ACTIVE' && <button className="btn-lifecycle" onClick={() => change('', 'PUT', { status: 'FINISHED' })}>結束活動</button>}
@@ -197,7 +200,7 @@ function Activity({ id, isSystem, onBack }) {
               </div>
             )}
           </div>
-          <div className="search-wrap"><input className="search-input" value={filter} placeholder="搜尋姓名或帳號…" aria-label="搜尋參加者" onChange={(e) => setFilter(e.target.value)} /></div>
+          <div className="search-wrap"><input className="search-input" value={filter} placeholder={act.clubId ? '搜尋姓名或帳號…' : '搜尋姓名、帳號或分會…'} aria-label="搜尋參加者" onChange={(e) => setFilter(e.target.value)} /></div>
           {!shown.length ? <div className="table-empty">{act.participants.length ? '沒有符合的人' : '還沒有參加者，按「加入會員」開始'}</div> : (
             <div className="machine-table-wrap">
               <table className="machine-list">
@@ -207,7 +210,7 @@ function Activity({ id, isSystem, onBack }) {
                     <tr key={p.participantId}>
                       <td><input type="checkbox" className="act-check" aria-label={`${personName(p)} 報到`} checked={!!p.checkedInAt} disabled={finished}
                                  onChange={(e) => change('/participants', 'PUT', { participantIds: [p.participantId], checkedIn: e.target.checked })} /></td>
-                      <td><div className="mc-name-zh">{personName(p)}</div><div className="mc-username">@{p.username}</div></td>
+                      <td><div className="mc-name-zh">{personName(p)}</div><div className="mc-username">@{p.username}</div>{!act.clubId && <div className="mc-muted">{p.clubNames}</div>}</td>
                       <td>
                         <select className="act-select" value={p.groupId || ''} disabled={finished} aria-label={`${personName(p)} 的組別`}
                                 onChange={(e) => change('/participants', 'PUT', { participantIds: [p.participantId], groupId: e.target.value || null })}>
@@ -331,17 +334,21 @@ function AddMembers({ act, tree, isSystem, onClose, onAdd }) {
   const [members, setMembers] = useState(null);
   const [picked, setPicked] = useState(new Set());
   const [groupId, setGroupId] = useState('');
+  const [club, setClub] = useState('');
   const [filter, setFilter] = useState('');
   const [error, setError] = useState('');
 
   useEffect(() => {
-    apiJson(`/users${isSystem ? `?club_id=${act.clubId}` : ''}`)
-      .then((all) => setMembers(all.filter((u) => (u.status || 'active') === 'active')), (e) => setError(e.message));
+    apiJson(`/users${isSystem && act.clubId ? `?club_id=${act.clubId}` : ''}`)
+      .then((all) => setMembers(all.filter((u) => (u.status || 'active') === 'active' && u.memberships.length)), (e) => setError(e.message));
   }, [isSystem, act.clubId]);
 
   const already = new Set(act.participants.map((p) => p.username));
   const q = filter.trim().toLowerCase();
-  const shown = (members || []).filter((u) => !already.has(u.username) && (!q || `${personName(u)} ${u.username}`.toLowerCase().includes(q)));
+  const clubsOf = (u) => (act.clubId ? '' : u.memberships.map((m) => m.clubName).join('、'));
+  const clubs = act.clubId ? [] : [...new Map((members || []).flatMap((u) => u.memberships).map((m) => [m.clubId, m.clubName]))].sort((a, b) => a[1].localeCompare(b[1]));
+  const shown = (members || []).filter((u) => !already.has(u.username) && (!club || u.memberships.some((m) => String(m.clubId) === club))
+    && (!q || `${personName(u)} ${u.username} ${clubsOf(u)}`.toLowerCase().includes(q)));
   const allShown = shown.length > 0 && shown.every((u) => picked.has(u.username));
   const toggle = (names, on) => {
     const next = new Set(picked);
@@ -353,13 +360,21 @@ function AddMembers({ act, tree, isSystem, onClose, onAdd }) {
     <div className="modal-overlay open" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="modal" role="dialog" aria-label="加入會員">
         <div className="modal-header"><h3>加入會員</h3><button className="modal-close" onClick={onClose} aria-label="關閉">✕</button></div>
+        {!act.clubId && (
+          <div className="modal-field"><label htmlFor="addClub">分會</label>
+            <select id="addClub" value={club} onChange={(e) => setClub(e.target.value)}>
+              <option value="">全部分會</option>
+              {clubs.map(([cid, name]) => <option key={cid} value={cid}>{name}</option>)}
+            </select>
+          </div>
+        )}
         <div className="modal-field"><input type="text" placeholder="搜尋姓名或帳號…" aria-label="搜尋會員" value={filter} onChange={(e) => setFilter(e.target.value)} /></div>
         <div className="act-members">
           {!members && !error && <div className="loading-spinner"><div className="spinner" /></div>}
           {members && !shown.length && <div className="act-note">沒有可以加入的會員</div>}
           {shown.length > 0 && <label><input type="checkbox" checked={allShown} onChange={(e) => toggle(shown.map((u) => u.username), e.target.checked)} />全選（{shown.length} 人）</label>}
           {shown.map((u) => (
-            <label key={u.username}><input type="checkbox" checked={picked.has(u.username)} onChange={(e) => toggle([u.username], e.target.checked)} />{personName(u)}<span className="mc-username">@{u.username}</span></label>
+            <label key={u.username}><input type="checkbox" checked={picked.has(u.username)} onChange={(e) => toggle([u.username], e.target.checked)} />{personName(u)}<span className="mc-username">@{u.username}</span>{!act.clubId && <span className="mc-muted act-club">{clubsOf(u)}</span>}</label>
           ))}
         </div>
         {tree.length > 0 && (

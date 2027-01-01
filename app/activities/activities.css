@@ -1,6 +1,8 @@
 /* 活動抽人. Tables, buttons and the modal come from machines.css. */
 .act-bar { display: flex; gap: 10px; margin-bottom: 8px; }
 .act-bar .search-input { background: #fff; }
+.act-hint { font-size: 12px; color: #64748b; margin-bottom: 8px; }
+.act-club { margin-left: auto; text-align: right; }
 .act-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
 .act-head h2 { font-size: 18px; overflow-wrap: anywhere; }
 .act-spacer { flex: 1; }
