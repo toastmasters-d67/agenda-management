@@ -1246,7 +1246,7 @@ Push 到 GitHub 的 **`master`** 分支，Vercel 自動部署到正式站；其�
 
 - **PR / push**：測試、`npm run build`、Python 語法與 import 檢查、從空資料庫跑完全部 migration。
 - **push 到 `main`**：api／web 映像在原生 runner 上分別建 arm64 與 amd64，推到 GHCR，貼上 commit SHA 與 `latest`（兩個映像一起換）。
-- **部署**：GitHub 不連進主機。樹莓派的 `club-management-update.timer` 每 5 分鐘跑 `deploy/pi/update.sh`：拉 `latest`，有新版就備份 → `alembic upgrade head` → 換容器 → 健康檢查，失敗換回上一版。從合併到上線約 10～15 分鐘。
+- **部署**：接著由 `deploy` job 連 WireGuard VPN、SSH 進樹莓派跑 `deploy/pi/update.sh`：拉 `latest`，備份 → `alembic upgrade head` → 換容器 → 健康檢查，失敗換回上一版，job 也會顯示失敗。樹莓派不再自己定時檢查。要用到的 secrets 見 [`deploy/pi/README.md`](deploy/pi/README.md)。
 
 ### 部署網址要注意的地方
 

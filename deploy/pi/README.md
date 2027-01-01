@@ -11,21 +11,44 @@ Raspberry Pi 5（8 GB，Debian 12 arm64），由 Quee 提供。透過 WireGuard 
 
 | 檔案 | 放到樹莓派的位置 |
 |---|---|
-| `docker-compose.yml`、`nginx.conf`、`nginx-app.conf`、`update.sh`、`backup.sh`、`certbot-deploy-hook.sh` | `/srv/club-management/` |
+| `docker-compose.yml`、`nginx.conf`、`nginx-app.conf`、`update.sh`、`ci-deploy.sh`、`backup.sh`、`certbot-deploy-hook.sh` | `/srv/club-management/` |
 | `env.example` | 複製成 `/srv/club-management/.env` 填值 |
 | `systemd/*.service`、`systemd/*.timer` | `/etc/systemd/system/` |
 
 ## 更新方式
 
-不用 SSH 部署：CI 在 main 通過後把 api／web 映像（amd64 + arm64）推到 GHCR 的 `latest`，
-樹莓派的 `club-management-update.timer` 每 5 分鐘跑 `update.sh`：
+每次更新都由 GitHub 發動：CI 在 main 通過後把 api／web 映像（amd64 + arm64）推到 GHCR 的
+`latest`，`deploy` job 再連 WireGuard VPN、SSH 進樹莓派執行 `update.sh`，等它跑完才算成功。
+樹莓派自己不會定時檢查新版。
 
-1. `docker compose pull`；`latest` 沒變就結束
+1. `docker compose pull`；和正在跑的同一版就結束
 2. 有新版：`backup.sh pre-deploy` → `alembic upgrade head` → `docker compose up -d`
 3. 120 秒內 `/login` 與 `/.well-known/oauth-protected-resource` 沒回應 → 換回上一版映像，
-   並記下這版，之後不再重試同一版（修好推新版，或手動 `./update.sh --force`）
+   GitHub 上的 `deploy` job 顯示失敗（紀錄就在 job 裡）；修好推新版，或重跑 `deploy` job 再試一次
 
 失敗時只換回映像，**migration 不會自動退回**；需要時用 `/mnt/hdd/backups/club-management/` 裡的 pre-deploy dump 還原（見 `backup.sh`）。
+
+這個目錄的檔案（compose、nginx 設定、這些腳本）和 `.env` **不會**跟著映像更新，改了要自己複製到樹莓派。
+
+### GitHub 連進來的設定
+
+- GitHub repo → Settings → Environments → `raspberry-pi`（只允許 `main` 分支），三個 secrets：
+
+  | Secret | 內容 |
+  |---|---|
+  | `PI_WIREGUARD_CONF` | WireGuard 設定檔全文。workflow 只讓 `10.66.66.1` 走 VPN |
+  | `PI_SSH_KEY` | 部署專用的 SSH 私鑰（不是個人的 key） |
+  | `PI_SSH_KNOWN_HOSTS` | 樹莓派的主機金鑰：`ssh-keyscan -t ed25519 10.66.66.1` |
+
+- 樹莓派 `~developer/.ssh/authorized_keys` 加一行，這把 key 就只能發動更新和查進度，不能開 shell：
+
+  ```
+  restrict,command="/srv/club-management/ci-deploy.sh" ssh-ed25519 AAAA… github-actions-deploy
+  ```
+- 更新在樹莓派背景執行，中途 VPN 斷線不影響，GitHub 會重新連上查結果。紀錄：`.deploy-runs/<run_id>-<attempt>/log`。
+- VPN 目前用的是 yutishih 的帳號（`10.66.66.3`）。同一個帳號同時只能一邊連線：部署的幾分鐘內，
+  他電腦上的 VPN 會不穩，反過來也會讓 GitHub 這邊重試。之後在樹莓派加一個 GitHub 專用的 peer，
+  換掉 `PI_WIREGUARD_CONF` 就好，程式不用改。
 
 ## 第一次安裝
 
@@ -57,7 +80,7 @@ sudo install -d -o developer -g developer -m 750 /mnt/hdd/backups/club-managemen
 sudo install -d -o developer -g developer -m 750 /srv/club-management
 cd /srv/club-management
 # 從 repo 複製 deploy/pi/ 的檔案過來（scp 或 git clone 後 cp）
-chmod 755 update.sh backup.sh certbot-deploy-hook.sh
+chmod 755 update.sh ci-deploy.sh backup.sh certbot-deploy-hook.sh
 cp env.example .env && chmod 600 .env    # 填值
 
 # 4. GHCR 登入（映像是 private；用只有 read:packages 的權杖）
@@ -77,7 +100,7 @@ curl -I http://127.0.0.1:8080/login
 # 7. 排程
 sudo cp systemd/club-management-*.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now club-management-update.timer club-management-backup.timer
+sudo systemctl enable --now club-management-backup.timer
 systemctl list-timers 'club-management-*'
 ```
 
@@ -112,7 +135,7 @@ Cloudflare 這個網域的 SSL 模式是 **Full**（2026-12 實測：自簽憑�
 cd /srv/club-management
 docker compose ps
 docker compose logs -f --tail 100 api web
-sudo journalctl -u club-management-update -n 100   # 自動更新紀錄
+ls -t .deploy-runs | head; cat .deploy-runs/<run>/log   # GitHub 發動的更新紀錄
 cat .deploy-history                              # 換版紀錄
 ls -lh /mnt/hdd/backups/club-management/
 ```

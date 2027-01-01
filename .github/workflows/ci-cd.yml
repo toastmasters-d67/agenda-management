@@ -109,7 +109,7 @@ jobs:
           retention-days: 1
 
   # 兩個映像在同一個 job 裡先貼 <sha>、再貼 latest（publish-latest.sh，不會讓舊版蓋掉新版），
-  # 樹莓派看 latest 拉新版時，api 與 web 不會停在不同版本。
+  # 樹莓派拉 latest 時，api 與 web 不會停在不同版本。
   publish-images:
     needs: build-image
     runs-on: ubuntu-latest
@@ -155,6 +155,61 @@ jobs:
       - name: Point latest at the newest published commit
         run: bash .github/scripts/publish-latest.sh
 
-  # 部署不在這裡：樹莓派的 club-management-update.timer 每 5 分鐘拉 GHCR 的 latest，
-  # 有新版就自己備份、migration、換容器（deploy/pi/update.sh）。舊 Azure VM 已刪除，
-  # 原本 SSH 進 VM 的 deploy job 一併拿掉。
+  # 經 WireGuard VPN 連進樹莓派，叫它更新到 latest 並等結果（.github/scripts/deploy-pi.sh）。
+  # 更新內容在樹莓派的 deploy/pi/update.sh：備份 → migration → 換容器 → 健康檢查，失敗換回上一版。
+  #
+  # 一次只跑一個；排隊的若被更新的一次取代也沒關係，每次都是更新到當下的 latest。
+  # 只想重新部署、不想重建映像：在這次 run 按 Re-run，只重跑這個 job。
+  deploy:
+    needs: publish-images
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # secrets 只放在這個 environment，而且只有 main 能用。
+    environment:
+      name: raspberry-pi
+      url: https://clubtools.toastmasters.org.tw
+    concurrency:
+      group: deploy-pi
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Connect VPN
+        env:
+          WG_CONFIG: ${{ secrets.PI_WIREGUARD_CONF }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends wireguard-tools
+          # DNS 不換：只有樹莓派走 VPN，其他連線照舊。
+          printf '%s\n' "$WG_CONFIG" | tr -d '\r' \
+            | sed -E '/^[[:space:]]*DNS[[:space:]]*=/Id; s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = 10.66.66.1/32|I' \
+            | sudo install -m 600 /dev/stdin /etc/wireguard/pi.conf
+          sudo wg-quick up pi
+          for _ in $(seq 1 20); do
+            if timeout 3 bash -c '</dev/tcp/10.66.66.1/22' 2>/dev/null; then echo "VPN 已連上"; exit 0; fi
+            sleep 2
+          done
+          echo "::error::VPN 連不上樹莓派"
+          exit 1
+
+      - name: Deploy
+        env:
+          DEPLOY_KEY: ${{ secrets.PI_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.PI_SSH_KNOWN_HOSTS }}
+          PI_SSH: developer@10.66.66.1
+          RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+          SSH_KEY: ${{ runner.temp }}/pi_key
+          SSH_KNOWN_HOSTS: ${{ runner.temp }}/pi_known_hosts
+        run: |
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$SSH_KEY"
+          printf '%s\n' "$KNOWN_HOSTS" | tr -d '\r' > "$SSH_KNOWN_HOSTS"
+          bash .github/scripts/deploy-pi.sh
+
+      - name: Disconnect VPN
+        if: always()
+        run: |
+          sudo wg-quick down pi || true
+          sudo rm -f /etc/wireguard/pi.conf "${{ runner.temp }}/pi_key"
