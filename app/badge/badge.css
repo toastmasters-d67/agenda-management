@@ -1,0 +1,22 @@
+/* 我的名牌. Fields, buttons and status colours come from machines.css. */
+.badge-layout { display: grid; grid-template-columns: minmax(0, 520px) 320px; gap: 24px; align-items: start; }
+.badge-card {
+  background: #fff; border: 1px solid #e2e8f0; border-radius: 12px;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.06); padding: 20px 22px;
+}
+.badge-card h2 { font-size: 14px; margin-bottom: 16px; }
+.badge-none { color: #475569; font-size: 14px; line-height: 1.7; }
+.badge-link { background: none; border: 0; color: #004165; text-decoration: underline; font-size: 12px; cursor: pointer; margin-left: 8px; }
+.badge-preview {
+  aspect-ratio: 4 / 3; border-radius: 12px; padding: 18px; margin-bottom: 8px;
+  background: #004165; color: #fff; font-size: 14px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  text-align: center; overflow: hidden; overflow-wrap: anywhere;
+}
+.badge-preview-org { font-size: 12px; opacity: 0.85; }
+.badge-preview-name { font-size: 28px; font-weight: 700; line-height: 1.2; }
+.badge-preview-role { color: #f2df74; font-size: 13px; }
+.badge-facts { font-size: 13px; display: grid; gap: 6px; color: #334155; }
+.badge-facts .mc-delivery { font-size: 13px; }
+.btn-modal-save:disabled { opacity: 0.5; cursor: not-allowed; }
+@media (max-width: 900px) { .badge-layout { grid-template-columns: minmax(0, 1fr); } }

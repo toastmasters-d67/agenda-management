@@ -21,3 +21,5 @@ PyYAML>=6.0
 Pillow>=10.0
 lxml>=5.0
 pydantic>=2.7
+# 電子名牌的 MQTT 連線（api/_mqtt.py）
+paho-mqtt>=2.1,<3

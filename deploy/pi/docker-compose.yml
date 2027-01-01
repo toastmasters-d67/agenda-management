@@ -37,6 +37,9 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-agenda}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-agenda}
+    # 名牌用的憑證與金鑰（見 env.example）；沒有用到名牌時是空目錄
+    volumes:
+      - ./keys:/run/keys:ro
     depends_on:
       db:
         condition: service_healthy

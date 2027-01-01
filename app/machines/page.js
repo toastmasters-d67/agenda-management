@@ -7,6 +7,7 @@ import Sidebar from '@/components/Sidebar';
 import SearchableSelect from '@/components/SearchableSelect';
 import './machines.css';
 import { withBase } from '@/lib/basePath';
+import { PROFILE_STATUS, REGISTRATION_STATUS, badgeError, isBadgeOnline, reportText } from '@/lib/badges';
 
 // 機台管理 — electronic name badges. A badge registers itself and shows a
 // pairing code; a club admin (or above) enters the code here and picks the
@@ -19,9 +20,6 @@ let membersClubId = null;  // which club `clubMembers` was loaded for
 let selectedClubId = null; // system admin's club picker
 let editingId = null;
 let lifecycle = null;      // { id, action } while the 停用／恢復／除役 dialog is open
-
-// A badge reads its content about once a minute; a few missed reads is offline.
-const ONLINE_WINDOW_MS = 3 * 60 * 1000;
 
 const STATUS_LABEL = { active: '使用中', pending: '未綁定', disabled: '已停用', retired: '已除役' };
 
@@ -49,9 +47,7 @@ const LIFECYCLE = {
 const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g,
   (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-function isOnline(m) {
-  return !!m.lastSeenAt && Date.now() - new Date(m.lastSeenAt).getTime() < ONLINE_WINDOW_MS;
-}
+const isOnline = isBadgeOnline;
 
 function formatSeen(iso) {
   if (!iso) return '從未上線';
@@ -135,7 +131,7 @@ function renderList() {
 
   const tbody = document.getElementById('machineTableBody');
   if (!list.length) {
-    tbody.innerHTML = `<tr><td colspan="5"><div class="table-empty">${machines.length ? '沒有符合的機台' : '尚無機台，按右上角「配對新名牌」開始'}</div></td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5"><div class="table-empty">${machines.length ? '沒有符合的機台' : '尚無機台。有配對碼的名牌按右上角「配對新名牌」；MQTT 名牌會自動註冊，由系統管理員指定分會後出現'}</div></td></tr>`;
     return;
   }
   const showClub = isSystemAdmin() && selectedClubId == null;
@@ -143,7 +139,8 @@ function renderList() {
     const member = m.username
       ? `<div class="mc-name-zh">${escHtml(m.nameZh || m.username)}</div>
          <div class="mc-name-en">${escHtml(m.nameEn)}${m.level ? ` · ${escHtml(m.level)}` : ''}</div>
-         ${m.bindingValid ? '' : '<div class="mc-warn">已不是本分會會員，名牌不會顯示</div>'}`
+         ${m.bindingValid ? '' : '<div class="mc-warn">已不是本分會會員，名牌不會顯示</div>'}
+         ${m.isDevice && m.status !== 'retired' ? deliveryHtml(m) : ''}`
       : '<span class="mc-muted">—</span>';
     return `
     <tr>
@@ -151,6 +148,7 @@ function renderList() {
         <div class="mc-name-zh">${escHtml(m.name) || '<span class="mc-muted">未命名</span>'}</div>
         <div class="mc-username">${escHtml(m.serial)}</div>
         ${m.isDevice ? `<div class="mc-name-en">${escHtml(deviceInfo(m))}</div>` : ''}
+        ${m.isDevice && m.status !== 'retired' && m.registrationStatus !== 'REGISTERED' ? `<div class="mc-warn">${escHtml(registrationText(m))}</div>` : ''}
         ${showClub ? `<div class="mc-name-en">${escHtml(m.clubName) || '<span class="mc-warn">尚未指定分會</span>'}</div>` : ''}
       </td>
       <td>${member}</td>
@@ -159,6 +157,7 @@ function renderList() {
           ? `<div class="mc-name-en" title="${escHtml([formatTime(m.statusAt), m.statusNote].filter(Boolean).join('・'))}">${escHtml(REASON_LABEL[m.statusReason] || m.statusReason)}</div>` : ''}</td>
       <td class="col-seen" title="${escHtml(formatTime(m.lastSeenAt))}">
         <span class="online-dot ${isOnline(m) ? 'on' : ''}"></span>${formatSeen(m.lastSeenAt)}
+        ${m.isDevice && reportText(m) ? `<div class="mc-name-en" title="名牌回報於 ${escHtml(formatTime(m.reportedAt))}">${escHtml(reportText(m))}</div>` : ''}
       </td>
       <td class="col-actions td-actions">
         ${m.status === 'retired' ? '' : `<button class="btn-edit-row" onclick="window.__machineEdit(${m.id})">編輯</button>`}
@@ -168,6 +167,19 @@ function renderList() {
       </td>
     </tr>`;
   }).join('');
+}
+
+// Whether the badge has confirmed showing this member yet.
+function deliveryHtml(m) {
+  if (!m.profileStatus) return '';
+  const [text, tone] = PROFILE_STATUS[m.profileStatus];
+  return `<div class="mc-delivery ${tone}" title="${escHtml(badgeError(m.profileError))}">${text}</div>`;
+}
+
+function registrationText(m) {
+  if (!m.isDevice) return '';
+  const error = m.registrationStatus === 'FAILED' ? `（${badgeError(m.registrationError)}）` : '';
+  return (REGISTRATION_STATUS[m.registrationStatus] || '尚未用新版協定註冊，請重新開機') + error;
 }
 
 function deviceInfo(m) {
@@ -249,6 +261,16 @@ async function openEditModal(id) {
   document.getElementById('eSuspendBtn').style.display = m.status === 'disabled' ? 'none' : '';
   document.getElementById('eReactivateBtn').style.display = m.status === 'disabled' ? '' : 'none';
   document.getElementById('eUnbindBtn').disabled = !m.username;
+  document.getElementById('eBadgeField').style.display = m.isDevice ? '' : 'none';
+  if (m.isDevice) {
+    const delivery = m.profileStatus ? PROFILE_STATUS[m.profileStatus][0] : '沒有要顯示的會員';
+    document.getElementById('eBadgeInfo').textContent = [
+      `註冊：${registrationText(m)}`,
+      `顯示內容：${delivery}${m.profileStatus === 'FAILED' ? `（${badgeError(m.profileError)}）` : ''}`,
+      reportText(m) && `回報：${reportText(m)}（${formatTime(m.reportedAt)}）`,
+    ].filter(Boolean).join('\n');
+    document.getElementById('eResendBtn').disabled = !m.profileStatus;
+  }
   setMsg('eMsg', '');
   document.getElementById('editModal').classList.add('open');
   await fillEditMembers(isSystemAdmin() ? m.clubId : 'own', m.username);
@@ -312,6 +334,16 @@ async function unbindMachine() {
     closeEditModal();
     await fetchMachines();
   } catch (e) { setMsg('eMsg', e.message); }
+}
+
+async function resendProfile() {
+  const btn = document.getElementById('eResendBtn');
+  btn.disabled = true;
+  try {
+    await apiJson(`/devices/${editingId}/profile/resend`, { method: 'POST' });
+    setMsg('eMsg', '已送出，名牌確認後狀態會變成「名牌已顯示」', false);
+    await fetchMachines();
+  } catch (e) { setMsg('eMsg', e.message); } finally { btn.disabled = false; }
 }
 
 // ---------------------------------------------------------------- suspend / reactivate / retire
@@ -551,7 +583,12 @@ export default function MachinesPage() {
             <SearchableSelect id="eMember" placeholder="輸入姓名或帳號搜尋…" emptyText="找不到符合的會員">
               <option value="">— 未綁定 —</option>
             </SearchableSelect>
-            <div className="field-hint">換成其他會員後，名牌會在一分鐘內自動更新，不需要重新配對。</div>
+            <div className="field-hint">換成其他會員後，名牌會自動更新，不需要重新配對。</div>
+          </div>
+          <div className="modal-field" id="eBadgeField" style={{ display: 'none' }}>
+            <label>名牌狀態</label>
+            <div className="badge-info" id="eBadgeInfo"></div>
+            <button className="btn-lifecycle" id="eResendBtn" onClick={resendProfile}>重新傳送顯示內容</button>
           </div>
           <div className="modal-field">
             <label>停用與除役</label>

@@ -10,7 +10,7 @@ import psycopg2
 import psycopg2.errors
 import psycopg2.extras
 import psycopg2.pool
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Depends, Query, Request
@@ -192,7 +192,19 @@ def _check_file_key(key: str):
     if not _FILE_KEY_RE.match(key or "") or ".." in key or "//" in key:
         raise HTTPException(status_code=404, detail="找不到檔案")
 
-app = FastAPI()
+@asynccontextmanager
+async def _lifespan(_app):
+    # The MQTT connection to the name badges, where one is configured. Whatever
+    # goes wrong with it must not keep the rest of the API from starting.
+    try:
+        await run_in_threadpool(_mqtt_start)
+    except Exception as e:
+        print(f"[mqtt] not started: {type(e).__name__}: {e}")
+    yield
+    await run_in_threadpool(_mqtt_stop)
+
+
+app = FastAPI(lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1948,16 +1960,16 @@ def machine_register(req: MachineRegisterRequest):
             # never paired into any club.
             cur.execute("DELETE FROM machine_pairings WHERE expires_at < NOW()")
             cur.execute("DELETE FROM machines mc WHERE club_id IS NULL AND status = 'pending'"
-                        " AND mqtt_username IS NULL"
+                        " AND device_uuid IS NULL"
                         " AND created_at < NOW() - INTERVAL '1 day'"
                         " AND NOT EXISTS (SELECT 1 FROM machine_pairings p WHERE p.machine_id = mc.id)")
             cur.execute("INSERT INTO machines (serial) VALUES (%s)"
                         " ON CONFLICT (serial) DO UPDATE SET serial = EXCLUDED.serial"
-                        " RETURNING id, status, mqtt_username", (serial,))
-            machine_id, status, mqtt_username = cur.fetchone()
+                        " RETURNING id, status, device_uuid IS NOT NULL", (serial,))
+            machine_id, status, is_device = cur.fetchone()
             # A serial is no proof of identity: a device with its own
             # credentials must not be taken over through this open endpoint.
-            if mqtt_username:
+            if is_device:
                 raise HTTPException(status_code=409, detail="此裝置請改用 /api/devices/register")
             if status == "retired":
                 raise HTTPException(status_code=403, detail="此機台已除役")
@@ -2008,10 +2020,7 @@ def machine_token(req: MachineTokenRequest):
 
 
 def get_current_machine(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
-    """The machine a badge token (either kind) belongs to. Also records that it was seen."""
-    if not credentials.credentials.startswith("mt_"):
-        d = _device_from_token(credentials.credentials)
-        return {"id": d["id"], "status": d["status"], "device": True}
+    """The machine a pairing-code badge's token belongs to. Also records that it was seen."""
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -2027,7 +2036,7 @@ def get_current_machine(credentials: HTTPAuthorizationCredentials = Depends(secu
             m = cur.fetchone()
     if not m:
         raise HTTPException(status_code=401, detail="機台憑證無效，請重新配對")
-    return {"id": m[0], "status": m[1], "device": False}
+    return {"id": m[0], "status": m[1]}
 
 
 @app.get("/api/machines/me/badge")
@@ -2035,8 +2044,8 @@ def machine_badge(request: Request, machine: dict = Depends(get_current_machine)
     """
     What the badge shows. 403 while disabled (keep polling — an admin may
     re-enable it); 401 once it is unbound, or its member has left the club
-    (register again to be re-paired). A /api/devices badge gets 404 for that
-    instead: its token is fine, it only has to wait for a member.
+    (register again to be re-paired). Only for pairing-code badges; the MQTT
+    ones are told what to show.
     """
     if machine["status"] == "disabled":
         raise HTTPException(status_code=403, detail="此機台已停用")
@@ -2053,8 +2062,6 @@ def machine_badge(request: Request, machine: dict = Depends(get_current_machine)
                 (machine["id"],),
             )
             r = cur.fetchone()
-    if not r and machine["device"]:
-        raise HTTPException(status_code=404, detail="機台尚未綁定會員")
     if not r:
         raise HTTPException(status_code=401, detail="機台尚未綁定會員，請重新配對")
     body = json.dumps({
@@ -2106,7 +2113,7 @@ def list_machines(club_id: Optional[int] = Query(None),
     scope = _machine_club_scope(user, club_id)
     where, args = ("WHERE mc.club_id = %s", [scope]) if scope is not None else (
         # Registered devices show up before they have a club: someone has to assign one.
-        "WHERE (mc.club_id IS NOT NULL OR mc.mqtt_username IS NOT NULL)", [])
+        "WHERE (mc.club_id IS NOT NULL OR mc.device_uuid IS NOT NULL)", [])
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -2116,12 +2123,15 @@ def list_machines(club_id: Optional[int] = Query(None),
                 "       EXISTS (SELECT 1 FROM club_memberships m"
                 "               WHERE m.username = mc.bound_username AND m.club_id = mc.club_id),"
                 "       mc.product_id, mc.hardware_revision, mc.firmware_version,"
-                "       mc.mqtt_username IS NOT NULL, e.reason, e.description, e.created_at"
+                "       mc.device_uuid, e.reason, e.description, e.created_at,"
+                "       mc.profile_revision, mc.profile, mc.last_report, mc.reported_at,"
+                "       reg.status, reg.error_code, upd.status, upd.error_code"
                 " FROM machines mc"
                 " LEFT JOIN clubs c ON c.id = mc.club_id"
                 " LEFT JOIN users u ON u.username = mc.bound_username"
                 " LEFT JOIN LATERAL (SELECT reason, description, created_at FROM machine_events"
                 "                    WHERE machine_id = mc.id ORDER BY id DESC LIMIT 1) e ON TRUE"
+                + _BADGE_STATE_SQL +
                 f" {where} ORDER BY c.name, mc.name NULLS LAST, mc.id",
                 args,
             )
@@ -2134,10 +2144,18 @@ def list_machines(club_id: Optional[int] = Query(None),
         # False when the member has since left the club: the badge shows nothing.
         "bindingValid": bool(r[5]) and r[14],
         "productId": r[15] or "", "hardwareRevision": r[16] or "", "firmwareVersion": r[17] or "",
-        # True: registered through /api/devices, with an MQTT account of its own.
-        "isDevice": r[18],
+        # An MQTT badge (registered through /api/devices); the rest is only for those.
+        "isDevice": r[18] is not None,
         # The last suspend / reactivate / retire.
         "statusReason": r[19] or "", "statusNote": r[20] or "", "statusAt": _iso(r[21]),
+        **({} if r[18] is None else {
+            "deviceId": str(r[18]), "onlineSeconds": _device_online_seconds(),
+            "registrationStatus": r[26], "registrationError": r[27],
+            # Whether the badge has confirmed showing this profile.
+            "profileStatus": r[28], "profileError": r[29], "revision": r[22], "profile": r[23],
+            # Only what the badge can measure; a missing reading is not 0.
+            "report": r[24] or {}, "reportedAt": _iso(r[25]),
+        }),
     } for r in rows]
 
 
@@ -2188,6 +2206,13 @@ def pair_machine(req: MachinePairRequest, user: dict = Depends(require_club_admi
 @app.put("/api/machines/{machine_id}")
 def update_machine(machine_id: int, req: MachineUpdateRequest,
                    user: dict = Depends(require_club_admin_or_above)):
+    with _machine_lock(machine_id):
+        out = _update_machine(machine_id, req, user)
+        _sync_quietly(machine_id)
+    return out
+
+
+def _update_machine(machine_id: int, req: MachineUpdateRequest, user: dict) -> dict:
     if req.status is not None and req.status not in ("active", "disabled"):
         raise HTTPException(status_code=400, detail="狀態只能是「啟用」或「停用」")
     if req.unbind and req.username:
@@ -2195,6 +2220,7 @@ def update_machine(machine_id: int, req: MachineUpdateRequest,
     with get_db() as conn:
         with conn.cursor() as cur:
             club_id, bound, status = _load_machine_for(cur, machine_id, user)
+            before = (club_id, bound)
             if status == "retired":
                 raise HTTPException(status_code=409, detail="此機台已除役，無法再變更")
             if req.club_id is not None and req.club_id != club_id:
@@ -2222,6 +2248,8 @@ def update_machine(machine_id: int, req: MachineUpdateRequest,
                 cur.execute("UPDATE machine_tokens SET revoked_at = NOW()"
                             " WHERE machine_id=%s AND revoked_at IS NULL", (machine_id,))
                 bound = None
+            if (club_id, bound) != before:
+                _wearer_changed(cur, machine_id)
             # 'active' needs someone to show; unbound it falls back to pending.
             new_status = req.status or status
             if new_status == "active" and not bound:
@@ -2242,34 +2270,86 @@ def delete_machine(machine_id: int, user: dict = Depends(require_club_admin_or_a
     with get_db() as conn:
         with conn.cursor() as cur:
             _load_machine_for(cur, machine_id, user)
-            cur.execute("SELECT mqtt_username FROM machines WHERE id=%s", (machine_id,))
+            cur.execute("SELECT device_uuid IS NOT NULL FROM machines WHERE id=%s", (machine_id,))
             if cur.fetchone()[0]:
-                # Deleting would leave its MQTT account behind, and let a
-                # retired device register again.
-                raise HTTPException(status_code=400, detail="這台裝置有自己的 MQTT 帳號，不能刪除，請改用「除役」")
+                # Its token would go on working, and a retired device could register again.
+                raise HTTPException(status_code=400, detail="MQTT 名牌不能刪除，請改用「除役」")
             cur.execute("DELETE FROM machines WHERE id=%s", (machine_id,))
     return {"ok": True}
 
 
 # ------------------------------------------------------------------ devices (MQTT 名牌)
-# Badges that follow the device-platform protocol. They are rows of `machines`
-# too (see migration 0031), so one 機台管理 page manages both kinds. Flow:
-#   register (bootstrap secret) → an MQTT account of its own, made in EMQX
-#   login    (that account)     → a one-hour access token (JWT)
-#   verify                      → what the Log Server asks about such a token
-# suspend / reactivate / retire are for admins, within the clubs they manage.
+# Badges that follow the device-platform protocol (README「機台管理」). They are
+# rows of `machines` too, marked by device_uuid, so one 機台管理 page manages
+# both kinds. Two channels:
+#   HTTPS, called by the badge: register and login with its bootstrap secret,
+#     both answered with a 24-hour JWT for MQTT; verify is for the Log Server.
+#   MQTT (api/_mqtt.py): we push what to show (retained, so a badge that was
+#     off still gets it) and highlight commands; it answers and reports.
 #
-# EMQX is changed last, inside the database transaction: if it refuses or is
-# down, nothing is recorded here, and every call to it is safe to repeat.
+# Rules that hold everywhere below:
+#   - Save first, publish after the commit, then record what the broker said —
+#     and only over a state that is still open, since the badge's own answer
+#     may have been quicker. No database row stays locked while we wait.
+#   - One thing at a time per badge: _machine_lock. (One API process; README.)
+#   - What could not be published stays PENDING and goes out later: _mqtt_tick.
 
-DEVICE_TOKEN_TTL = 3600            # seconds
-DEVICE_SCOPES = ["logs:upload"]
-_DEVICE_SN_RE = re.compile(r"[A-Za-z0-9:_-]{1,64}")      # it goes into MQTT names: no / + #
+DEVICE_TOKEN_TTL = 24 * 3600       # seconds, both JWTs
+DEVICE_TOKEN_ISSUER = "name-badge-backend"
+DEVICE_SCOPE = "logs:upload"
+DEVICE_ACK_SECONDS = 120           # for a badge to answer a REGISTER or PROFILE_UPDATE
+COMMAND_TTL_SECONDS = 30           # a highlight may start this long after the draw
+COMMAND_GRACE_SECONDS = 15         # and its result may take this much longer than it runs
+_DEVICE_SN_RE = re.compile(r"[A-Za-z0-9:_-]{1,64}")      # it goes into MQTT topics: no / + #
 _DEVICE_ACTIONS = {                # action → (new API status, timestamp field)
     "suspend":    ("SUSPENDED", "suspendedAt"),
     "reactivate": ("ACTIVE",    "reactivatedAt"),
     "retire":     ("RETIRED",   "retiredAt"),
 }
+_MQTT_TOPICS = ["v1/products/name-badge/devices/+/config/ack", "device/+/report",
+                "v1/products/name-badge/devices/+/commands/result"]
+_MQTT_TOPIC_RE = re.compile(r"v1/products/name-badge/devices/([^/]+)/(config/ack|commands/result)"
+                            r"|device/([^/]+)/(report)")
+
+
+def _device_topic(sn: str, what: str) -> str:
+    return f"v1/products/name-badge/devices/{sn}/{what}"
+
+
+def _device_online_seconds() -> int:
+    """Nothing heard over MQTT for this long: offline. Must exceed the badges' report interval."""
+    return int(os.getenv("DEVICE_ONLINE_SECONDS") or 300)
+
+
+class _McuSpec(BaseModel):
+    model:           str = Field(min_length=1, max_length=64)
+    board:           str = Field(min_length=1, max_length=64)
+    siliconRevision: str = Field(min_length=1, max_length=32)
+    flashSizeMB:     Optional[int] = None
+
+
+class _BatterySpec(BaseModel):
+    chemistry:      str = Field(min_length=1, max_length=32)
+    capacityMah:    int
+    nominalVoltage: Optional[float] = None
+
+
+class _ChargerSpec(BaseModel):
+    model: str = Field(min_length=1, max_length=64)
+
+
+class _DisplaySpec(BaseModel):
+    controller: str = Field(min_length=1, max_length=64)
+    resolution: str = Field(min_length=1, max_length=32)
+    interface:  str = Field(min_length=1, max_length=32)
+    sizeInch:   Optional[float] = None
+
+
+class DeviceComponents(BaseModel):
+    mcu:     _McuSpec
+    battery: _BatterySpec
+    charger: _ChargerSpec
+    display: _DisplaySpec
 
 
 class DeviceRegisterRequest(BaseModel):
@@ -2278,12 +2358,12 @@ class DeviceRegisterRequest(BaseModel):
     hardwareRevision: str = Field(min_length=1, max_length=32)
     firmwareVersion:  str = Field(min_length=1, max_length=32)
     bootstrapSecret:  str
+    components:       DeviceComponents
 
 
 class DeviceLoginRequest(BaseModel):
-    deviceSn:     str
-    mqttUsername: str
-    mqttPassword: str
+    deviceSn:        str
+    bootstrapSecret: str
 
 
 class DeviceLifecycleRequest(BaseModel):
@@ -2291,6 +2371,23 @@ class DeviceLifecycleRequest(BaseModel):
     description: Optional[str] = Field(None, max_length=500)
 
 
+class BrokerError(HTTPException):
+    """The broker did not take a message. Answered as the protocol says: {"error": {"code": …}}."""
+
+    def __init__(self, status: int, code: str, detail: str, reason: Optional[int] = None):
+        super().__init__(status_code=status, detail=detail)
+        self.code, self.reason = code, reason
+
+
+@app.exception_handler(BrokerError)
+async def _broker_error_response(_request: Request, e: BrokerError):
+    error = {"code": e.code}
+    if e.reason is not None:
+        error["mqttReasonCode"] = f"0x{e.reason:02x}"
+    return JSONResponse({"error": error, "detail": e.detail}, status_code=e.status_code)
+
+
+# ---------------- secrets and tokens
 def _device_bootstrap_secret(sn: str) -> str:
     """HMAC-SHA256 of the serial, keyed with the 64-character string shared with the firmware (as text, not decoded); hex."""
     import hashlib
@@ -2304,24 +2401,60 @@ def _same(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode(), b.encode())
 
 
-def _device_token_key() -> str:
-    # Its own key, derived from JWT_SECRET: a device token can never pass as a
-    # member's login, nor the other way round.
-    import hashlib
-    return hmac.new(JWT_SECRET.encode(), b"device-access-token", hashlib.sha256).hexdigest()
+def _check_bootstrap(sn: str, secret: str):
+    if not _DEVICE_SN_RE.fullmatch(sn):
+        raise HTTPException(status_code=400, detail="deviceSn 格式不正確")
+    if not _same(_device_bootstrap_secret(sn), secret.lower()):
+        raise HTTPException(status_code=401, detail="bootstrapSecret 不正確")
+
+
+_device_keys: Dict[str, Any] = {}
+
+
+def _device_jwt_key():
+    """The RSA key that signs device tokens; EMQX checks them with its public half."""
+    path = os.getenv("DEVICE_JWT_PRIVATE_KEY_FILE", "")
+    if path not in _device_keys:
+        from cryptography.hazmat.primitives.serialization import load_pem_private_key
+        try:
+            with open(path, "rb") as f:
+                _device_keys[path] = load_pem_private_key(f.read(), password=None)
+        except (OSError, ValueError, TypeError) as e:
+            print(f"[devices] DEVICE_JWT_PRIVATE_KEY_FILE: {type(e).__name__}")
+            raise HTTPException(status_code=503, detail="裝置 JWT 的簽章金鑰未設定或無法讀取（DEVICE_JWT_PRIVATE_KEY_FILE）")
+    return _device_keys[path]
+
+
+def _device_token(audience: str, sn: str, device_uuid: str, **extra) -> tuple:
+    """(signed JWT, when it expires in Unix seconds)"""
+    now = int(time.time())
+    claims = {"iss": DEVICE_TOKEN_ISSUER, "aud": audience, "sub": sn, "deviceId": str(device_uuid),
+              "iat": now, "exp": now + DEVICE_TOKEN_TTL, **extra}
+    return jwt.encode(claims, _device_jwt_key(), algorithm="RS256"), claims["exp"]
+
+
+def _device_mqtt_settings(sn: str, device_uuid: str) -> dict:
+    host = os.getenv("MQTT_BROKER_HOST", "")
+    if not host:
+        raise HTTPException(status_code=503, detail="MQTT 伺服器位址未設定（MQTT_BROKER_HOST）")
+    token, expires = _device_token("emqx", sn, device_uuid)
+    return {"brokerHost": host, "brokerPort": int(os.getenv("MQTT_BROKER_PORT") or 8883),
+            "jwt": token, "expiresAt": expires}
 
 
 def _device_status(status: str) -> str:
     return {"disabled": "SUSPENDED", "retired": "RETIRED"}.get(status, "ACTIVE")
 
 
-def _utc_iso(ts: datetime) -> str:
-    return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _unix(ts: datetime) -> int:
+    return int(ts.timestamp())
 
 
 @contextmanager
 def _emqx_errors():
     from api import _emqx
+    if not _emqx.configured():
+        raise HTTPException(status_code=503, detail="EMQX 管理 API 未設定（EMQX_API_*），無法切斷或恢復名牌的連線，操作沒有完成")
     try:
         yield
     except _emqx.EmqxError as e:
@@ -2329,86 +2462,266 @@ def _emqx_errors():
         raise HTTPException(status_code=502, detail="MQTT 伺服器（EMQX）沒有回應或拒絕要求，操作沒有完成，請再試一次")
 
 
-@app.post("/api/devices/register")
-def device_register(req: DeviceRegisterRequest):
+# ---------------- the MQTT connection
+_mqtt_client = None
+_machine_locks: Dict[int, Any] = {}
+
+
+def _machine_lock(machine_id: int):
+    import threading
+    return _machine_locks.setdefault(machine_id, threading.RLock())
+
+
+def _mqtt_start():
+    """On API startup. Without MQTT settings (Vercel, local) there is simply no connection."""
+    global _mqtt_client
+    from api import _mqtt
+    if _mqtt_client is None and _mqtt.configured():
+        client = _mqtt.Platform(_MQTT_TOPICS, _on_mqtt_message, _mqtt_tick)
+        client.start()
+        _mqtt_client = client
+
+
+def _mqtt_stop():
+    global _mqtt_client
+    client, _mqtt_client = _mqtt_client, None
+    if client:
+        client.stop()
+
+
+def _publish(topic: str, message: Optional[dict], retain: bool = False):
     """
-    Called by the device when it holds no MQTT credentials. A serial that is
-    already registered is a recovery: same device, new password, the old
-    password and access tokens stop working.
+    Returns once the broker has the message; raises BrokerError otherwise.
+
+    0x10 ("nobody is subscribed right now") is only an error for a command. A
+    retained message is stored all the same, and a badge registering for the
+    first time cannot be subscribed yet: refusing would lock it out for good.
     """
-    import secrets
-    from api import _emqx
-    if not _DEVICE_SN_RE.fullmatch(req.deviceSn):
-        raise HTTPException(status_code=400, detail="deviceSn 格式不正確")
-    if not _same(_device_bootstrap_secret(req.deviceSn), req.bootstrapSecret.lower()):
-        raise HTTPException(status_code=401, detail="bootstrapSecret 不正確")
-    host = os.getenv("MQTT_BROKER_HOST", "")
-    if not host or not _emqx.configured():
-        raise HTTPException(status_code=503, detail="MQTT 伺服器未設定（MQTT_BROKER_HOST、EMQX_API_*）")
-    username, password = f"nb-{req.deviceSn}", secrets.token_urlsafe(32)
+    from api import _mqtt
+    try:
+        if _mqtt_client is None:
+            raise _mqtt.Unavailable()
+        reason = _mqtt_client.publish(topic, message, retain)
+    except _mqtt.Unavailable:
+        raise BrokerError(503, "MQTT_UNAVAILABLE", "目前連不上 MQTT 伺服器，請稍後再試")
+    except _mqtt.AckTimeout:
+        raise BrokerError(504, "MQTT_PUBACK_TIMEOUT", "MQTT 伺服器沒有確認收到，不確定是否送出，請稍後再試")
+    if reason >= 0x80:
+        raise BrokerError(502, "MQTT_REJECTED", "MQTT 伺服器拒絕了這則訊息", reason)
+    if reason == _mqtt.NO_SUBSCRIBERS and not retain:
+        raise BrokerError(409, "MQTT_NO_SUBSCRIBERS", "名牌目前沒有連線，訊息沒有送達", reason)
+
+
+# ---------------- operations: REGISTER and PROFILE_UPDATE
+def _new_operation(cur, machine_id: int, operation: str, assignment_id=None, revision=None) -> str:
+    """Starts an attempt; an earlier one still open is superseded."""
+    cur.execute("UPDATE machine_operations SET status='FAILED', error_code='SUPERSEDED', updated_at=NOW()"
+                " WHERE machine_id=%s AND operation=%s AND status IN ('PENDING', 'MESSAGE_SENT')",
+                (machine_id, operation))
+    cur.execute("SELECT nextval('machine_operations_id_seq')")
+    n = cur.fetchone()[0]
+    operation_id = f"{'REG' if operation == 'REGISTER' else 'UPD'}-{n:04d}"
+    # A registration holds back profile updates, so it has a deadline from the
+    # start; an update that is still waiting to go out does not.
+    cur.execute("INSERT INTO machine_operations (id, operation_id, machine_id, operation, assignment_id,"
+                "   revision, deadline_at)"
+                " VALUES (%s, %s, %s, %s, %s, %s, CASE WHEN %s THEN NOW() + %s * INTERVAL '1 second' END)",
+                (n, operation_id, machine_id, operation, assignment_id, revision,
+                 operation == "REGISTER", DEVICE_ACK_SECONDS))
+    return operation_id
+
+
+def _operation_sent(operation_id: str):
     with get_db() as conn:
         with conn.cursor() as cur:
-            # The upsert also locks the row until EMQX has answered.
+            cur.execute("UPDATE machine_operations SET status='MESSAGE_SENT', updated_at=NOW(),"
+                        "   deadline_at = NOW() + %s * INTERVAL '1 second'"
+                        " WHERE operation_id=%s AND status='PENDING'", (DEVICE_ACK_SECONDS, operation_id))
+
+
+def _operation_rejected(machine_id: int, operation_id: str, operation: str):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE machine_operations SET status='FAILED', error_code='MQTT_REJECTED', updated_at=NOW()"
+                        " WHERE operation_id=%s AND status='PENDING'", (operation_id,))
+            if operation == "REGISTER":
+                _after_registration(cur, machine_id)
+
+
+def _after_registration(cur, machine_id: int):
+    """
+    The retained REGISTER has done its job, whichever way it ended: queue the
+    wearer's profile to take its place, or an empty message if nobody wears it.
+    """
+    cur.execute("SELECT assignment_id, profile_revision FROM machines WHERE id=%s", (machine_id,))
+    assignment, revision = cur.fetchone()
+    if assignment:
+        _new_operation(cur, machine_id, "PROFILE_UPDATE", assignment, revision)
+    else:
+        cur.execute("UPDATE machines SET clear_retained=TRUE WHERE id=%s", (machine_id,))
+
+
+def _clean_profile(p: dict) -> dict:
+    """Trimmed, without control characters, and without the empty fields (which the badge clears)."""
+    out = {}
+    for k in ("name", "jobTitle", "organization", "organizationUnit", "role", "logoUrl"):
+        v = re.sub(r"[\x00-\x1f\x7f]+", " ", str(p.get(k) or "")).strip()
+        if v:
+            out[k] = v
+    return out
+
+
+def _default_profile(cur, machine_id: int) -> dict:
+    cur.execute("SELECT u.name_zh, u.name_en, u.username, u.level, c.name_zh, c.name, c.logo_url"
+                " FROM machines mc JOIN users u ON u.username = mc.bound_username"
+                " LEFT JOIN clubs c ON c.id = mc.club_id WHERE mc.id=%s", (machine_id,))
+    zh, en, username, level, club_zh, club, logo = cur.fetchone()
+    logo = logo or ""
+    if logo.startswith("/"):
+        logo = (os.getenv("PUBLIC_BASE_URL") or "").rstrip("/") + logo
+    return _clean_profile({
+        "name": (" ".join(x for x in (zh, en) if x) or username)[:100],
+        "organization": (club_zh or club or "")[:100], "role": level or "TM",
+        "logoUrl": logo if re.match(r"https?://", logo) else ""})
+
+
+def _wearer_changed(cur, machine_id: int):
+    """After binding, rebinding or unbinding. _sync_badge then tells the badge."""
+    cur.execute("SELECT bound_username, profile_revision FROM machines WHERE id=%s AND device_uuid IS NOT NULL",
+                (machine_id,))
+    row = cur.fetchone()
+    if not row:
+        return          # a pairing-code badge reads what to show by itself
+    _cancel_commands(cur, machine_id, "ASSIGNMENT_CHANGED")
+    if not row[0]:
+        cur.execute("UPDATE machine_operations SET status='FAILED', error_code='SUPERSEDED', updated_at=NOW()"
+                    " WHERE machine_id=%s AND operation='PROFILE_UPDATE' AND status IN ('PENDING', 'MESSAGE_SENT')",
+                    (machine_id,))
+        cur.execute("UPDATE machines SET assignment_id=NULL, profile=NULL, profile_edited_at=NULL,"
+                    " clear_retained=TRUE WHERE id=%s", (machine_id,))
+        return
+    cur.execute("SELECT nextval('machine_assignment_seq')")
+    assignment = f"ASSIGN-{cur.fetchone()[0]:04d}"
+    cur.execute("UPDATE machines SET assignment_id=%s, profile=%s::jsonb, profile_edited_at=NULL,"
+                " profile_revision = profile_revision + 1, clear_retained=FALSE WHERE id=%s",
+                (assignment, json.dumps(_default_profile(cur, machine_id)), machine_id))
+    _new_operation(cur, machine_id, "PROFILE_UPDATE", assignment, row[1] + 1)
+
+
+def _sync_badge(machine_id: int):
+    """
+    Publish what the broker should now keep for this badge, if that has not
+    happened yet: the waiting profile update, or an empty message. Held back
+    while a registration is open, because both use the same retained message.
+    """
+    with _machine_lock(machine_id):
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT serial, assignment_id, profile_revision, profile, clear_retained,"
+                            "   EXISTS (SELECT 1 FROM machine_operations o WHERE o.machine_id = mc.id"
+                            "           AND operation='REGISTER' AND status IN ('PENDING', 'MESSAGE_SENT'))"
+                            " FROM machines mc WHERE id=%s", (machine_id,))
+                serial, assignment, revision, profile, clear, registering = cur.fetchone()
+                cur.execute("SELECT operation_id FROM machine_operations WHERE machine_id=%s"
+                            " AND operation='PROFILE_UPDATE' AND status='PENDING' ORDER BY id DESC LIMIT 1",
+                            (machine_id,))
+                op = cur.fetchone()
+        if registering:
+            return
+        topic = _device_topic(serial, "config/set")
+        if clear:
+            _publish(topic, None, retain=True)
+            with get_db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE machines SET clear_retained=FALSE WHERE id=%s", (machine_id,))
+        elif op:
+            try:
+                _publish(topic, {"operation": "PROFILE_UPDATE", "operationId": op[0], "assignmentId": assignment,
+                                 "revision": revision, "profile": profile}, retain=True)
+            except BrokerError as e:
+                if e.code == "MQTT_REJECTED":
+                    _operation_rejected(machine_id, op[0], "PROFILE_UPDATE")
+                raise
+            _operation_sent(op[0])
+
+
+def _sync_quietly(machine_id: int):
+    """For callers whose own work is done and saved: if the broker is away, _mqtt_tick catches up."""
+    try:
+        _sync_badge(machine_id)
+    except BrokerError as e:
+        print(f"[devices] badge {machine_id}: {e.code}")
+
+
+# ---------------- called by the badge
+@app.post("/api/devices/register", status_code=202)
+def device_register(req: DeviceRegisterRequest):
+    """
+    Called by a badge without credentials, also to start over. 202 means the
+    broker holds our REGISTER message; the badge connects with the JWT, finds
+    it, and confirms over MQTT. A repeated call while that is open continues
+    the same attempt.
+    """
+    _check_bootstrap(req.deviceSn, req.bootstrapSecret)
+    with get_db() as conn:
+        with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO machines (serial, product_id, hardware_revision, firmware_version)"
-                " VALUES (%s, %s, %s, %s) ON CONFLICT (serial) DO UPDATE SET"
-                "   product_id = EXCLUDED.product_id, hardware_revision = EXCLUDED.hardware_revision,"
-                "   firmware_version = EXCLUDED.firmware_version"
-                " RETURNING id, status, credential_version",
-                (req.deviceSn, req.productId, req.hardwareRevision, req.firmwareVersion))
-            device_id, status, version = cur.fetchone()
+                "INSERT INTO machines AS mc (serial, product_id, hardware_revision, firmware_version, components,"
+                "   device_uuid) VALUES (%s, %s, %s, %s, %s::jsonb, gen_random_uuid())"
+                " ON CONFLICT (serial) DO UPDATE SET product_id = EXCLUDED.product_id,"
+                "   hardware_revision = EXCLUDED.hardware_revision, firmware_version = EXCLUDED.firmware_version,"
+                "   components = EXCLUDED.components, device_uuid = COALESCE(mc.device_uuid, EXCLUDED.device_uuid)"
+                " RETURNING id, status, device_uuid, bound_username, assignment_id",
+                (req.deviceSn, req.productId, req.hardwareRevision, req.firmwareVersion,
+                 json.dumps(req.components.model_dump(exclude_none=True))))
+            machine_id, status, device_uuid, bound, assignment = cur.fetchone()
             if _device_status(status) != "ACTIVE":
                 raise HTTPException(status_code=403, detail="此裝置已停用或除役")
-            cur.execute("UPDATE machines SET mqtt_username=%s, mqtt_password_hash=%s,"
-                        " credential_version = credential_version + 1, last_seen_at = NOW() WHERE id=%s",
-                        (username, _sha256(password), device_id))
+            # Before anything is saved or sent: can we answer at all?
+            mqtt = _device_mqtt_settings(req.deviceSn, device_uuid)
             # Left over if this badge used to run the pairing-code firmware.
-            cur.execute("DELETE FROM machine_pairings WHERE machine_id=%s", (device_id,))
+            cur.execute("DELETE FROM machine_pairings WHERE machine_id=%s", (machine_id,))
             cur.execute("UPDATE machine_tokens SET revoked_at = NOW()"
-                        " WHERE machine_id=%s AND revoked_at IS NULL", (device_id,))
-            with _emqx_errors():
-                _emqx.set_user(username, password)
-                if version:
-                    _emqx.kick(username)
-    return {"deviceId": str(device_id), "deviceSn": req.deviceSn, "status": "ACTIVE",
-            "mqtt": {"brokerHost": host, "brokerPort": int(os.getenv("MQTT_BROKER_PORT") or 8883),
-                     "username": username, "password": password, "clientId": username}}
+                        " WHERE machine_id=%s AND revoked_at IS NULL", (machine_id,))
+            if bound and not assignment:
+                _wearer_changed(cur, machine_id)
+    with _machine_lock(machine_id):
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE machine_operations SET deadline_at = NOW() + %s * INTERVAL '1 second'"
+                            " WHERE machine_id=%s AND operation='REGISTER' AND status IN ('PENDING', 'MESSAGE_SENT')"
+                            "   AND deadline_at > NOW() RETURNING operation_id, status",
+                            (DEVICE_ACK_SECONDS, machine_id))
+                op = cur.fetchone() or (_new_operation(cur, machine_id, "REGISTER"), "PENDING")
+        if op[1] == "PENDING":
+            try:
+                _publish(_device_topic(req.deviceSn, "config/set"),
+                         {"operation": "REGISTER", "operationId": op[0]}, retain=True)
+            except BrokerError as e:
+                if e.code == "MQTT_REJECTED":
+                    _operation_rejected(machine_id, op[0], "REGISTER")
+                raise
+            _operation_sent(op[0])
+    return {"deviceId": str(device_uuid), "deviceSn": req.deviceSn, "status": "ACTIVE", "operationId": op[0],
+            "registrationStatus": "MESSAGE_SENT", "mqtt": mqtt}
 
 
 @app.post("/api/devices/login")
 def device_login(req: DeviceLoginRequest):
+    """A registered badge's next 24 hours: one token for the Log Server, one for MQTT."""
+    _check_bootstrap(req.deviceSn, req.bootstrapSecret)
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("UPDATE machines SET last_seen_at = NOW()"
-                        " WHERE serial=%s AND mqtt_username=%s AND mqtt_password_hash=%s"
-                        " RETURNING id, status, credential_version",
-                        (req.deviceSn, req.mqttUsername, _sha256(req.mqttPassword)))
+            cur.execute("SELECT device_uuid, status FROM machines WHERE serial=%s AND device_uuid IS NOT NULL",
+                        (req.deviceSn,))
             row = cur.fetchone()
     if not row:
-        raise HTTPException(status_code=401, detail="裝置憑證不正確")
+        raise HTTPException(status_code=404, detail="此裝置尚未註冊")
     if _device_status(row[1]) != "ACTIVE":
-        raise HTTPException(status_code=403, detail="此裝置已停用")
-    now = int(time.time())
-    token = jwt.encode({"sub": str(row[0]), "ver": row[2], "scope": DEVICE_SCOPES,
-                        "iat": now, "exp": now + DEVICE_TOKEN_TTL},
-                       _device_token_key(), algorithm=JWT_ALGORITHM)
-    return {"accessToken": token, "tokenType": "Bearer", "expiresIn": DEVICE_TOKEN_TTL}
-
-
-def _device_from_token(token: str) -> dict:
-    """The device a login token belongs to, whatever its status; 401 if the token is no good."""
-    try:
-        claims = jwt.decode(token, _device_token_key(), algorithms=[JWT_ALGORITHM])
-    except jwt.InvalidTokenError:
-        raise HTTPException(status_code=401, detail="裝置 Token 無效或已過期，請重新登入")
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("UPDATE machines SET last_seen_at = NOW() WHERE id=%s AND credential_version=%s"
-                        " RETURNING id, serial, product_id, status", (int(claims["sub"]), claims["ver"]))
-            row = cur.fetchone()
-    if not row:
-        raise HTTPException(status_code=401, detail="裝置 Token 無效或已過期，請重新登入")
-    return {"id": row[0], "serial": row[1], "product_id": row[2], "status": row[3], "claims": claims}
+        raise HTTPException(status_code=403, detail="此裝置已停用或除役")
+    token, expires = _device_token("log-server", req.deviceSn, row[0], scope=DEVICE_SCOPE)
+    return {"accessToken": token, "tokenType": "Bearer", "expiresAt": expires,
+            "mqtt": _device_mqtt_settings(req.deviceSn, row[0])}
 
 
 @app.post("/api/devices/verify")
@@ -2418,28 +2731,183 @@ def device_verify(credentials: HTTPAuthorizationCredentials = Depends(security))
     (suspended or retired) also say {"valid": false}, so a caller that looks
     at the status alone and one that looks at the body alone are both right.
     """
+    row = None
+    key = _device_jwt_key().public_key()
     try:
-        d = _device_from_token(credentials.credentials)
-    except HTTPException as e:
-        return JSONResponse({"valid": False, "detail": e.detail}, status_code=e.status_code)
-    status = _device_status(d["status"])
+        claims = jwt.decode(credentials.credentials, key, algorithms=["RS256"], audience="log-server",
+                            issuer=DEVICE_TOKEN_ISSUER, options={"require": ["exp", "iat", "sub"]})
+    except jwt.InvalidTokenError:
+        claims = None
+    if claims:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT product_id, status FROM machines WHERE serial=%s AND device_uuid::text=%s",
+                            (claims["sub"], str(claims.get("deviceId"))))
+                row = cur.fetchone()
+    if not row:
+        return JSONResponse({"valid": False, "detail": "裝置 Token 無效或已過期，請重新登入"}, status_code=401)
+    status = _device_status(row[1])
     valid = status == "ACTIVE"
     return JSONResponse({
-        "valid": valid, "deviceId": str(d["id"]), "deviceSn": d["serial"], "productId": d["product_id"],
-        "status": status, "scope": d["claims"]["scope"],
-        "expiresAt": _utc_iso(datetime.fromtimestamp(d["claims"]["exp"], timezone.utc)),
+        "valid": valid, "deviceId": claims["deviceId"], "deviceSn": claims["sub"], "productId": row[0],
+        "status": status, "scope": str(claims.get("scope") or "").split(), "expiresAt": claims["exp"],
     }, status_code=200 if valid else 403)
 
 
+# ---------------- what the badges send
+def _on_mqtt_message(topic: str, payload: bytes):
+    m = _MQTT_TOPIC_RE.fullmatch(topic)
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        data = None
+    if not m or not isinstance(data, dict):
+        print(f"[mqtt] ignored a malformed message on {topic[:120]}")
+        return
+    sn, kind = (m[1], m[2]) if m[1] else (m[3], m[4])
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            # The topic says which badge it is: the broker lets each one
+            # publish only under its own serial.
+            cur.execute("UPDATE machines SET last_seen_at = NOW()"
+                        " WHERE serial=%s AND device_uuid IS NOT NULL AND status <> 'retired' RETURNING id", (sn,))
+            row = cur.fetchone()
+            if not row:
+                return
+            {"config/ack": _on_config_ack, "commands/result": _on_command_result,
+             "report": _on_report}[kind](cur, row[0], data)
+    if kind == "config/ack":
+        _sync_quietly(row[0])          # a registration that just ended lets the profile through
+
+
+def _error_code(data: dict) -> str:
+    return re.sub(r"[^\w.:-]+", "_", str(data.get("errorCode") or "UNKNOWN"))[:100]
+
+
+def _on_config_ack(cur, machine_id: int, data: dict):
+    operation = data.get("operation")
+    done = {"REGISTER": "REGISTERED", "PROFILE_UPDATE": "APPLIED"}.get(operation)
+    if not done or data.get("status") not in (done, "FAILED"):
+        return
+    cur.execute("SELECT id, operation_id, status, error_code, assignment_id, revision FROM machine_operations"
+                " WHERE machine_id=%s AND operation=%s ORDER BY id DESC LIMIT 1 FOR UPDATE", (machine_id, operation))
+    op = cur.fetchone()
+    # Only the latest attempt, only while it is undecided. A missing answer is
+    # not a decision: one that comes after the deadline still counts.
+    if not op or op[1] != data.get("operationId"):
+        return
+    late = op[2] == "FAILED" and op[3] == "ACK_TIMEOUT"
+    if op[2] not in ("PENDING", "MESSAGE_SENT") and not late:
+        return
+    if operation == "PROFILE_UPDATE" and (op[4], op[5]) != (data.get("assignmentId"), data.get("revision")):
+        return
+    ok = data["status"] == done
+    cur.execute("UPDATE machine_operations SET status=%s, error_code=%s, updated_at=NOW() WHERE id=%s",
+                (data["status"], None if ok else _error_code(data), op[0]))
+    if operation == "REGISTER" and not late:
+        _after_registration(cur, machine_id)
+
+
+def _on_report(cur, machine_id: int, data: dict):
+    def number(key, low, high):
+        v = data.get(key)
+        return v if type(v) is int and low <= v <= high else None
+    at, firmware = number("reportedAt", 1, 2 ** 40), data.get("firmwareVersion")
+    if at is None or not isinstance(firmware, str) or not firmware.strip():
+        return
+    if at > time.time() + 600:         # a wrong clock would hide every later report
+        print(f"[mqtt] badge {machine_id}: reportedAt is in the future, report ignored")
+        return
+    # What the badge cannot measure is absent, never 0 or false.
+    sample = {"batteryPercent": number("batteryPercent", 0, 100), "wifiRssiDbm": number("wifiRssiDbm", -200, 50),
+              "uptimeSec": number("uptimeSec", 0, 2 ** 40),
+              "charging": data.get("charging") if isinstance(data.get("charging"), bool) else None}
+    cur.execute("UPDATE machines SET last_report=%s::jsonb, reported_at=to_timestamp(%s), firmware_version=%s"
+                " WHERE id=%s AND (reported_at IS NULL OR reported_at < to_timestamp(%s))",
+                (json.dumps({k: v for k, v in sample.items() if v is not None}), at, firmware.strip()[:32],
+                 machine_id, at))
+
+
+def _on_command_result(cur, machine_id: int, data: dict):
+    status = data.get("status")
+    if status not in ("ACCEPTED", "SUCCEEDED", "FAILED", "EXPIRED"):
+        return
+    # sent_at: an answer proves it arrived, even if the broker never said so.
+    cur.execute("UPDATE badge_commands SET status=%s, error_code=%s, sent_at=COALESCE(sent_at, NOW()),"
+                " updated_at=NOW() WHERE command_id=%s AND machine_id=%s AND status = ANY(%s)",
+                (status, _error_code(data) if status == "FAILED" else None, str(data.get("commandId")), machine_id,
+                 ["PENDING", "MESSAGE_SENT"] + (["ACCEPTED"] if status != "ACCEPTED" else [])))
+
+
+_sync_retry_at: Dict[int, float] = {}
+
+
+def _mqtt_tick():
+    """Every few seconds: close what nobody answered, and send what is still waiting."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE machine_operations SET status='FAILED', error_code='ACK_TIMEOUT', updated_at=NOW()"
+                        " WHERE status IN ('PENDING', 'MESSAGE_SENT') AND deadline_at < NOW()"
+                        " RETURNING machine_id, operation")
+            for machine_id, operation in cur.fetchall():
+                if operation == "REGISTER":
+                    _after_registration(cur, machine_id)
+            # Broker never said it had the message: not delivered. Unless it is
+            # only that answer that went missing; then nobody knows.
+            cur.execute("UPDATE badge_commands SET updated_at=NOW(),"
+                        "   status = CASE WHEN sent_at IS NULL AND error_code IS DISTINCT FROM 'MQTT_PUBACK_TIMEOUT'"
+                        "                 THEN 'FAILED' ELSE 'TIMED_OUT' END,"
+                        "   error_code = CASE WHEN sent_at IS NULL THEN COALESCE(error_code, 'NOT_DELIVERED') END"
+                        " WHERE status IN ('PENDING', 'MESSAGE_SENT', 'ACCEPTED') AND deadline_at < NOW()")
+            # Members leave clubs in several places that know nothing of
+            # badges. Theirs must stop showing them.
+            gone = ("mc.device_uuid IS NOT NULL AND mc.assignment_id IS NOT NULL AND mc.status <> 'retired'"
+                    " AND NOT EXISTS (SELECT 1 FROM club_memberships m"
+                    "                 WHERE m.username = mc.bound_username AND m.club_id = mc.club_id)")
+            cur.execute(f"SELECT mc.id FROM machines mc WHERE {gone}")
+            left = [r[0] for r in cur.fetchall()]
+    for machine_id in left:
+        with _machine_lock(machine_id), get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE machines mc SET bound_username=NULL, bound_by=NULL, bound_at=NULL,"
+                            "   status = CASE WHEN status='active' THEN 'pending' ELSE status END"
+                            f" WHERE mc.id=%s AND {gone}", (machine_id,))
+                if cur.rowcount:
+                    _wearer_changed(cur, machine_id)
+    if _mqtt_client is None or not _mqtt_client.ready:
+        return
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM machines mc WHERE device_uuid IS NOT NULL AND (clear_retained OR EXISTS ("
+                        "   SELECT 1 FROM machine_operations o WHERE o.machine_id = mc.id"
+                        "   AND operation='PROFILE_UPDATE' AND status='PENDING')) ORDER BY id")
+            waiting = [r[0] for r in cur.fetchall()]
+    now = time.monotonic()
+    for machine_id in waiting:
+        if _sync_retry_at.get(machine_id, 0) > now:
+            continue
+        try:
+            _sync_badge(machine_id)
+            _sync_retry_at.pop(machine_id, None)
+        except BrokerError as e:
+            print(f"[devices] badge {machine_id}: {e.code}")
+            _sync_retry_at[machine_id] = now + 60
+            if e.code != "MQTT_REJECTED":
+                return          # it is the broker, not this badge
+
+
+# ---------------- suspend / reactivate / retire
 def _change_lifecycle(cur, machine_id: int, action: str, reason: str,
                       description: Optional[str], actor: str) -> tuple:
     """
     Suspend, reactivate or retire, for either kind of badge. Returns (serial,
-    when). Permission is the caller's to check. Call it last in a transaction.
+    when). Permission is the caller's to check. Call it last in a transaction:
+    EMQX is changed inside it, so if EMQX refuses, nothing is recorded here,
+    and every call to it is safe to repeat.
     """
-    cur.execute("SELECT serial, status, bound_username, mqtt_username FROM machines"
+    cur.execute("SELECT serial, status, bound_username, device_uuid IS NOT NULL FROM machines"
                 " WHERE id=%s FOR UPDATE", (machine_id,))
-    serial, status, bound, mqtt_username = cur.fetchone()
+    serial, status, bound, is_device = cur.fetchone()
     if status == "retired":
         raise HTTPException(status_code=409, detail="此機台已除役，無法再變更")
     if action == "suspend" and status == "disabled":
@@ -2450,40 +2918,58 @@ def _change_lifecycle(cur, machine_id: int, action: str, reason: str,
            "reactivate": "active" if bound else "pending"}[action]
     cur.execute("UPDATE machines SET status=%s WHERE id=%s", (new, machine_id))
     if action == "retire":
-        cur.execute("UPDATE machines SET mqtt_password_hash=NULL,"
-                    " credential_version = credential_version + 1 WHERE id=%s", (machine_id,))
         cur.execute("DELETE FROM machine_pairings WHERE machine_id=%s", (machine_id,))
         cur.execute("UPDATE machine_tokens SET revoked_at = NOW()"
                     " WHERE machine_id=%s AND revoked_at IS NULL", (machine_id,))
+        if is_device:
+            cur.execute("UPDATE machine_operations SET status='FAILED', error_code='RETIRED', updated_at=NOW()"
+                        " WHERE machine_id=%s AND status IN ('PENDING', 'MESSAGE_SENT')", (machine_id,))
+            cur.execute("UPDATE machines SET clear_retained=TRUE WHERE id=%s", (machine_id,))
+    if action != "reactivate":
+        _cancel_commands(cur, machine_id, _DEVICE_ACTIONS[action][0])
     cur.execute("INSERT INTO machine_events (machine_id, action, reason, description, actor)"
                 " VALUES (%s, %s, %s, %s, %s) RETURNING created_at",
                 (machine_id, action, reason, (description or "").strip() or None, actor))
     at = cur.fetchone()[0]
-    if mqtt_username:
+    if is_device:
+        # Its MQTT username is its serial. No new token from us, and a ban in
+        # EMQX for the one it still holds.
         from api import _emqx
         with _emqx_errors():
             if action == "reactivate":
-                _emqx.unban(mqtt_username)
+                _emqx.unban(serial)
             else:
-                if action == "suspend":
-                    _emqx.ban(mqtt_username, reason)
-                else:
-                    _emqx.delete_user(mqtt_username)
-                _emqx.kick(mqtt_username)
+                _emqx.ban(serial, reason)
+                _emqx.kick(serial)
     return serial, at
 
 
-def _device_lifecycle(device_id: str, action: str, req: DeviceLifecycleRequest, user: dict) -> dict:
-    if not re.fullmatch(r"[0-9]{1,9}", device_id):
+def _find_device(cur, device_id: str, user: dict) -> tuple:
+    """(row id, public id) for a deviceId, or the plain number of a pairing-code badge."""
+    by_number = re.fullmatch(r"[0-9]{1,9}", device_id)
+    cur.execute(f"SELECT id, COALESCE(device_uuid::text, id::text) FROM machines"
+                f" WHERE {'id' if by_number else 'device_uuid::text'} = %s",
+                (int(device_id) if by_number else device_id.lower(),))
+    row = cur.fetchone()
+    if not row:
         raise HTTPException(status_code=404, detail="找不到此機台或無權限")
+    _load_machine_for(cur, row[0], user)
+    return row
+
+
+def _device_lifecycle(device_id: str, action: str, req: DeviceLifecycleRequest, user: dict) -> dict:
     with get_db() as conn:
         with conn.cursor() as cur:
-            _load_machine_for(cur, int(device_id), user)
-            serial, at = _change_lifecycle(cur, int(device_id), action, req.reason,
-                                           req.description, user["username"])
+            machine_id, public_id = _find_device(cur, device_id, user)
+    with _machine_lock(machine_id):
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                serial, at = _change_lifecycle(cur, machine_id, action, req.reason,
+                                               req.description, user["username"])
+        _sync_quietly(machine_id)
     status, at_field = _DEVICE_ACTIONS[action]
-    return {"deviceId": device_id, "deviceSn": serial, "status": status,
-            at_field: _utc_iso(at), "reason": req.reason}
+    return {"deviceId": public_id, "deviceSn": serial, "status": status,
+            at_field: _unix(at), "reason": req.reason}
 
 
 @app.post("/api/devices/{device_id}/suspend")
@@ -2503,6 +2989,486 @@ def retire_device(device_id: str, req: DeviceLifecycleRequest,
                   user: dict = Depends(require_club_admin_or_above)):
     # All or nothing: had revoking failed, this would have been an error.
     return {**_device_lifecycle(device_id, "retire", req, user), "credentialsRevoked": True}
+
+
+# ---------------- what a badge shows
+class BadgeProfile(BaseModel):
+    name:             str = Field(min_length=1, max_length=100)
+    jobTitle:         Optional[str] = Field(None, max_length=100)
+    organization:     Optional[str] = Field(None, max_length=100)
+    organizationUnit: Optional[str] = Field(None, max_length=100)
+    role:             Optional[str] = Field(None, max_length=100)
+    logoUrl:          Optional[str] = Field(None, max_length=500)
+
+
+class BadgeProfileRequest(BaseModel):
+    revision: Optional[int] = None
+    profile:  BadgeProfile
+
+
+# The latest registration (reg) and the latest delivery of the current profile
+# (upd), to join onto `machines mc`.
+_BADGE_STATE_SQL = (
+    " LEFT JOIN LATERAL (SELECT status, error_code FROM machine_operations o WHERE o.machine_id = mc.id"
+    "   AND o.operation='REGISTER' ORDER BY o.id DESC LIMIT 1) reg ON TRUE"
+    " LEFT JOIN LATERAL (SELECT operation_id, status, error_code FROM machine_operations o"
+    "   WHERE o.machine_id = mc.id AND o.operation='PROFILE_UPDATE' AND o.assignment_id = mc.assignment_id"
+    "   AND o.revision = mc.profile_revision ORDER BY o.id DESC LIMIT 1) upd ON TRUE")
+# Someone wearing several shows on the one bound last.
+_CURRENT_BADGE_SQL = ("mc.device_uuid IS NOT NULL AND mc.status <> 'retired'"
+                      " AND mc.assignment_id IS NOT NULL ORDER BY mc.bound_at DESC NULLS LAST, mc.id DESC LIMIT 1")
+
+
+def _my_badge(cur, username: str) -> Optional[dict]:
+    cur.execute("SELECT mc.id, mc.device_uuid, mc.serial, mc.name, c.name, mc.status, mc.profile_revision, mc.profile,"
+                "       mc.last_seen_at, mc.last_report, mc.reported_at, reg.status, reg.error_code,"
+                "       upd.operation_id, upd.status, upd.error_code, mc.profile_edited_at"
+                " FROM machines mc LEFT JOIN clubs c ON c.id = mc.club_id" + _BADGE_STATE_SQL +
+                " WHERE mc.bound_username=%s AND " + _CURRENT_BADGE_SQL, (username,))
+    r = cur.fetchone()
+    return r and {
+        "id": r[0], "deviceId": str(r[1]), "deviceSn": r[2], "name": r[3] or "", "clubName": r[4] or "",
+        "status": _device_status(r[5]), "revision": r[6], "profile": r[7] or {},
+        "lastSeenAt": _iso(r[8]), "onlineSeconds": _device_online_seconds(),
+        "report": r[9] or {}, "reportedAt": _iso(r[10]),
+        "registrationStatus": r[11], "registrationError": r[12],
+        "operationId": r[13], "profileStatus": r[14], "profileError": r[15], "edited": r[16] is not None,
+    }
+
+
+@app.get("/api/badge/me")
+def get_my_badge(user: dict = Depends(get_current_user)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            return {"badge": _my_badge(cur, user["username"])}
+
+
+@app.put("/api/badge/me", status_code=202)
+def update_my_badge(req: BadgeProfileRequest, user: dict = Depends(get_current_user)):
+    """
+    Replace what the caller's own badge shows. 202 once the broker has it
+    (MESSAGE_SENT); PENDING if it has to wait for the badge to finish
+    registering. Sending the same again continues the delivery, or starts a
+    new one of the same revision if it had failed.
+    """
+    profile = _clean_profile(req.profile.model_dump())
+    if "name" not in profile:
+        raise HTTPException(status_code=400, detail="請填寫名牌上的姓名")
+    if "logoUrl" in profile and not re.fullmatch(r"https?://[^\s/]+\S*", profile["logoUrl"]):
+        raise HTTPException(status_code=400, detail="Logo 網址要以 http:// 或 https:// 開頭")
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            badge = _my_badge(cur, user["username"])
+    if not badge:
+        raise HTTPException(status_code=404, detail="你目前沒有綁定名牌，請聯絡分會幹部")
+    with _machine_lock(badge["id"]):
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                badge, before = _my_badge(cur, user["username"]), badge
+                if not badge or badge["id"] != before["id"]:
+                    raise HTTPException(status_code=409, detail="你的名牌剛剛換了，請重新整理")
+                if badge["status"] != "ACTIVE":
+                    raise HTTPException(status_code=409, detail="你的名牌目前停用中，無法更新")
+                current, base = badge["revision"], req.revision
+                # base == current - 1: the answer to this very edit got lost.
+                if profile == badge["profile"] and base in (None, current, current - 1):
+                    if badge["profileStatus"] in (None, "FAILED"):
+                        _queue_profile(cur, badge["id"])
+                elif base != current and (base is not None or badge["edited"]):
+                    raise HTTPException(status_code=409, detail="名牌內容已經被改過，請重新整理後再修改")
+                else:
+                    cur.execute("UPDATE machines SET profile=%s::jsonb, profile_revision = profile_revision + 1,"
+                                " profile_edited_at=NOW() WHERE id=%s", (json.dumps(profile), badge["id"]))
+                    _queue_profile(cur, badge["id"])
+        _sync_badge(badge["id"])
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            return _profile_delivery(cur, badge["id"])
+
+
+def _queue_profile(cur, machine_id: int):
+    cur.execute("SELECT assignment_id, profile_revision FROM machines WHERE id=%s", (machine_id,))
+    _new_operation(cur, machine_id, "PROFILE_UPDATE", *cur.fetchone())
+
+
+def _profile_delivery(cur, machine_id: int) -> dict:
+    cur.execute("SELECT upd.operation_id, mc.device_uuid, mc.profile_revision, upd.status"
+                " FROM machines mc" + _BADGE_STATE_SQL + " WHERE mc.id=%s", (machine_id,))
+    op, device_uuid, revision, status = cur.fetchone()
+    return {"operationId": op, "deviceId": str(device_uuid), "revision": revision, "status": status}
+
+
+@app.post("/api/devices/{device_id}/profile/resend", status_code=202)
+def resend_badge_profile(device_id: str, user: dict = Depends(require_club_admin_or_above)):
+    """Send the current profile again: same revision, new operation."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            machine_id, _ = _find_device(cur, device_id, user)
+    with _machine_lock(machine_id):
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT status, assignment_id FROM machines WHERE id=%s", (machine_id,))
+                status, assignment = cur.fetchone()
+                if not assignment or status == "retired":
+                    raise HTTPException(status_code=409, detail="這台名牌目前沒有要顯示的會員")
+                _queue_profile(cur, machine_id)
+        _sync_badge(machine_id)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            return _profile_delivery(cur, machine_id)
+
+
+# ------------------------------------------------------------------ activities（活動與抽人亮燈）
+# An activity has participants, optionally in (nested) groups, who check in on
+# the day. POST /api/command picks one of them at random and lights up the
+# badge they wear. Activities belong to a club and are for its admins.
+
+_PUBLIC_ID = {"activity": "ACT", "group": "G", "participant": "P"}
+
+
+def _pub(kind: str, n: Optional[int]) -> Optional[str]:
+    return None if n is None else f"{_PUBLIC_ID[kind]}-{n}"
+
+
+def _unpub(kind: str, value: str) -> int:
+    m = re.fullmatch(_PUBLIC_ID[kind] + r"-([0-9]{1,9})", value or "")
+    if not m:
+        raise HTTPException(status_code=404, detail={"activity": "找不到此活動或無權限", "group": "找不到這個組別",
+                                                     "participant": "找不到這位參加者"}[kind])
+    return int(m[1])
+
+
+class ActivityCreateRequest(BaseModel):
+    name:    str = Field(min_length=1, max_length=100)
+    club_id: Optional[int] = None      # system_admin only
+
+
+class ActivityUpdateRequest(BaseModel):
+    name:   Optional[str] = Field(None, min_length=1, max_length=100)
+    status: Optional[str] = Field(None, pattern=r"^(DRAFT|ACTIVE|FINISHED)$")
+
+
+class GroupRequest(BaseModel):
+    name:     str = Field(min_length=1, max_length=100)
+    parentId: Optional[str] = None     # only when creating
+
+
+class ParticipantsAddRequest(BaseModel):
+    usernames: List[str] = Field(min_length=1, max_length=500)
+    groupId:   Optional[str] = None
+
+
+class ParticipantsUpdateRequest(BaseModel):
+    participantIds: List[str] = Field(min_length=1, max_length=500)
+    checkedIn:      Optional[bool] = None
+    groupId:        Optional[str] = None     # sent as null: out of every group
+
+
+class HighlightParameters(BaseModel):
+    durationMs: int = Field(ge=1000, le=60000)
+    intervalMs: int = Field(ge=100, le=5000)
+
+
+class BadgeCommandRequest(BaseModel):
+    requestId:   str = Field(min_length=1, max_length=100)
+    activityId:  str
+    groupId:     Optional[str] = None
+    commandType: str = Field(pattern=r"^HIGHLIGHT_BADGE$")
+    parameters:  HighlightParameters
+
+
+def _load_activity(cur, activity_id: str, user: dict, editing: bool = False) -> tuple:
+    """(id, club_id, name, status) of an activity this admin may manage."""
+    cur.execute("SELECT id, club_id, name, status FROM activities WHERE id=%s", (_unpub("activity", activity_id),))
+    row = cur.fetchone()
+    if not row or (user["role"] != "system_admin" and row[1] != user["club_id"]):
+        raise HTTPException(status_code=404, detail="找不到此活動或無權限")
+    if editing and row[3] == "FINISHED":
+        raise HTTPException(status_code=409, detail="活動已結束，要修改請先重新開始")
+    return row
+
+
+def _load_group(cur, aid: int, group_id: Optional[str]) -> Optional[int]:
+    if group_id is None:
+        return None
+    gid = _unpub("group", group_id)
+    cur.execute("SELECT 1 FROM activity_groups WHERE id=%s AND activity_id=%s", (gid, aid))
+    if not cur.fetchone():
+        raise HTTPException(status_code=404, detail="找不到這個組別")
+    return gid
+
+
+def _clean_name(name: str) -> str:
+    name = name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="請填寫名稱")
+    return name
+
+
+def _participants(cur, aid: int) -> list:
+    """Everyone in the activity; `problem` is why a draw would pass them over, None if it would not."""
+    cur.execute("SELECT p.id, p.username, u.name_zh, u.name_en, p.group_id, p.checked_in_at, mc.id, mc.name, mc.serial,"
+                "       mc.status, mc.assignment_id, mc.last_seen_at > NOW() - %s * INTERVAL '1 second',"
+                "       reg.status, upd.status"
+                " FROM activity_participants p JOIN users u USING (username)"
+                " LEFT JOIN LATERAL (SELECT mc.* FROM machines mc WHERE mc.bound_username = p.username AND "
+                + _CURRENT_BADGE_SQL + ") mc ON TRUE" + _BADGE_STATE_SQL +
+                " WHERE p.activity_id=%s ORDER BY p.id", (_device_online_seconds(), aid))
+    out = []
+    for r in cur.fetchall():
+        problem = ("NOT_CHECKED_IN" if not r[5] else "NO_BADGE" if r[6] is None
+                   else "BADGE_SUSPENDED" if r[9] != "active" else "NOT_REGISTERED" if r[12] != "REGISTERED"
+                   else "OFFLINE" if not r[11] else "PROFILE_NOT_SHOWN" if r[13] != "APPLIED" else None)
+        out.append({"id": r[0], "username": r[1], "nameZh": r[2] or "", "nameEn": r[3] or "", "groupId": r[4],
+                    "checkedInAt": r[5], "machineId": r[6], "badge": (r[7] or r[8]) if r[6] else None,
+                    "assignmentId": r[10], "problem": problem})
+    return out
+
+
+@app.get("/api/activities")
+def list_activities(club_id: Optional[int] = Query(None), user: dict = Depends(require_club_admin_or_above)):
+    scope = _machine_club_scope(user, club_id)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT a.id, a.name, a.status, a.created_at, c.name, COUNT(p.id), COUNT(p.checked_in_at)"
+                        " FROM activities a JOIN clubs c ON c.id = a.club_id"
+                        " LEFT JOIN activity_participants p ON p.activity_id = a.id"
+                        " WHERE %s::int IS NULL OR a.club_id = %s GROUP BY a.id, c.name ORDER BY a.id DESC",
+                        (scope, scope))
+            return [{"activityId": _pub("activity", r[0]), "name": r[1], "status": r[2], "createdAt": _iso(r[3]),
+                     "clubName": r[4], "participants": r[5], "checkedIn": r[6]} for r in cur.fetchall()]
+
+
+@app.post("/api/activities", status_code=201)
+def create_activity(req: ActivityCreateRequest, user: dict = Depends(require_club_admin_or_above)):
+    club_id = _machine_club_scope(user, req.club_id)
+    if club_id is None:
+        raise HTTPException(status_code=400, detail="請先選擇分會")
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM clubs WHERE id=%s", (club_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=400, detail="找不到此分會")
+            cur.execute("INSERT INTO activities (club_id, name, created_by) VALUES (%s, %s, %s) RETURNING id",
+                        (club_id, _clean_name(req.name), user["username"]))
+            return {"activityId": _pub("activity", cur.fetchone()[0])}
+
+
+@app.get("/api/activities/{activity_id}")
+def get_activity(activity_id: str, user: dict = Depends(require_club_admin_or_above)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            aid, club_id, name, status = _load_activity(cur, activity_id, user)
+            cur.execute("SELECT id, name, parent_id FROM activity_groups WHERE activity_id=%s ORDER BY id", (aid,))
+            groups = [{"groupId": _pub("group", g[0]), "name": g[1], "parentId": _pub("group", g[2])}
+                      for g in cur.fetchall()]
+            people = [{"participantId": _pub("participant", p["id"]), "groupId": _pub("group", p["groupId"]),
+                       "checkedInAt": _iso(p["checkedInAt"]),
+                       **{k: p[k] for k in ("username", "nameZh", "nameEn", "badge", "problem")}}
+                      for p in _participants(cur, aid)]
+            cur.execute("SELECT b.command_id, b.participant_id, b.username, u.name_zh, u.name_en, b.group_id, g.name,"
+                        "       b.status, b.error_code, b.created_at"
+                        " FROM badge_commands b LEFT JOIN users u USING (username)"
+                        " LEFT JOIN activity_groups g ON g.id = b.group_id"
+                        " WHERE b.activity_id=%s ORDER BY b.id DESC LIMIT 20", (aid,))
+            commands = [{"commandId": c[0], "participantId": _pub("participant", c[1]),
+                         "name": " ".join(x for x in c[3:5] if x) or c[2], "groupId": _pub("group", c[5]),
+                         "groupName": c[6] or "", "status": c[7], "errorCode": c[8], "createdAt": _iso(c[9])}
+                        for c in cur.fetchall()]
+    return {"activityId": activity_id, "clubId": club_id, "name": name, "status": status,
+            "groups": groups, "participants": people, "commands": commands}
+
+
+@app.put("/api/activities/{activity_id}")
+def update_activity(activity_id: str, req: ActivityUpdateRequest, user: dict = Depends(require_club_admin_or_above)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            aid, _, name, status = _load_activity(cur, activity_id, user)
+            cur.execute("UPDATE activities SET name=%s, status=%s WHERE id=%s",
+                        (_clean_name(req.name) if req.name is not None else name, req.status or status, aid))
+    return {"ok": True}
+
+
+@app.delete("/api/activities/{activity_id}")
+def delete_activity(activity_id: str, user: dict = Depends(require_club_admin_or_above)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM activities WHERE id=%s", (_load_activity(cur, activity_id, user)[0],))
+    return {"ok": True}
+
+
+@app.post("/api/activities/{activity_id}/groups", status_code=201)
+def create_group(activity_id: str, req: GroupRequest, user: dict = Depends(require_club_admin_or_above)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            aid = _load_activity(cur, activity_id, user, editing=True)[0]
+            cur.execute("INSERT INTO activity_groups (activity_id, parent_id, name) VALUES (%s, %s, %s) RETURNING id",
+                        (aid, _load_group(cur, aid, req.parentId), _clean_name(req.name)))
+            return {"groupId": _pub("group", cur.fetchone()[0])}
+
+
+@app.put("/api/activities/{activity_id}/groups/{group_id}")
+def rename_group(activity_id: str, group_id: str, req: GroupRequest,
+                 user: dict = Depends(require_club_admin_or_above)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            aid = _load_activity(cur, activity_id, user, editing=True)[0]
+            cur.execute("UPDATE activity_groups SET name=%s WHERE id=%s",
+                        (_clean_name(req.name), _load_group(cur, aid, group_id)))
+    return {"ok": True}
+
+
+@app.delete("/api/activities/{activity_id}/groups/{group_id}")
+def delete_group(activity_id: str, group_id: str, user: dict = Depends(require_club_admin_or_above)):
+    """Its subgroups go too; the people stay in the activity, without a group."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            aid = _load_activity(cur, activity_id, user, editing=True)[0]
+            cur.execute("DELETE FROM activity_groups WHERE id=%s", (_load_group(cur, aid, group_id),))
+    return {"ok": True}
+
+
+@app.post("/api/activities/{activity_id}/participants")
+def add_participants(activity_id: str, req: ParticipantsAddRequest,
+                     user: dict = Depends(require_club_admin_or_above)):
+    """Members of the activity's club. Anyone already in it is left as they are."""
+    names = list(dict.fromkeys(req.usernames))
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            aid, club_id, _, _ = _load_activity(cur, activity_id, user, editing=True)
+            gid = _load_group(cur, aid, req.groupId)
+            cur.execute("SELECT m.username FROM club_memberships m JOIN users u USING (username)"
+                        " WHERE m.club_id=%s AND u.status <> 'pending' AND m.username = ANY(%s)", (club_id, names))
+            known = {r[0] for r in cur.fetchall()}
+            unknown = [n for n in names if n not in known]
+            if unknown:
+                raise HTTPException(status_code=400, detail="這些人不是本分會的會員：" + "、".join(unknown[:10]))
+            psycopg2.extras.execute_values(
+                cur, "INSERT INTO activity_participants (activity_id, username, group_id) VALUES %s"
+                     " ON CONFLICT (activity_id, username) DO NOTHING RETURNING id",
+                [(aid, n, gid) for n in names], page_size=500)
+            return {"added": len(cur.fetchall())}
+
+
+@app.put("/api/activities/{activity_id}/participants")
+def update_participants(activity_id: str, req: ParticipantsUpdateRequest,
+                        user: dict = Depends(require_club_admin_or_above)):
+    """Check people in or out, or move them to another group."""
+    ids = [_unpub("participant", p) for p in req.participantIds]
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            aid = _load_activity(cur, activity_id, user, editing=True)[0]
+            if req.checkedIn is not None:
+                cur.execute("UPDATE activity_participants"
+                            " SET checked_in_at = CASE WHEN %s THEN COALESCE(checked_in_at, NOW()) END"
+                            " WHERE activity_id=%s AND id = ANY(%s)", (req.checkedIn, aid, ids))
+            if "groupId" in req.model_fields_set:
+                cur.execute("UPDATE activity_participants SET group_id=%s WHERE activity_id=%s AND id = ANY(%s)",
+                            (_load_group(cur, aid, req.groupId), aid, ids))
+    return {"ok": True}
+
+
+@app.delete("/api/activities/{activity_id}/participants/{participant_id}")
+def remove_participant(activity_id: str, participant_id: str, user: dict = Depends(require_club_admin_or_above)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            aid = _load_activity(cur, activity_id, user, editing=True)[0]
+            cur.execute("DELETE FROM activity_participants WHERE activity_id=%s AND id=%s",
+                        (aid, _unpub("participant", participant_id)))
+    return {"ok": True}
+
+
+# ---------------- the draw
+def _cancel_commands(cur, machine_id: int, error_code: str):
+    cur.execute("UPDATE badge_commands SET status='FAILED', error_code=%s, updated_at=NOW()"
+                " WHERE machine_id=%s AND status IN ('PENDING', 'MESSAGE_SENT', 'ACCEPTED')",
+                (error_code, machine_id))
+
+
+def _group_and_below(cur, aid: int, gid: int) -> set:
+    cur.execute("WITH RECURSIVE t AS (SELECT id FROM activity_groups WHERE id=%s AND activity_id=%s"
+                "  UNION SELECT g.id FROM activity_groups g JOIN t ON g.parent_id = t.id) SELECT id FROM t", (gid, aid))
+    return {r[0] for r in cur.fetchall()}
+
+
+@app.post("/api/command", status_code=202)
+def badge_command(req: BadgeCommandRequest, user: dict = Depends(require_club_admin_or_above)):
+    """
+    Light up the badge of one random participant who is checked in and whose
+    badge can show it. The pick is saved under requestId before anything is
+    sent: repeating the request never draws someone else.
+    """
+    import secrets
+    params = req.parameters.model_dump()
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            aid, _, _, status = _load_activity(cur, req.activityId, user)
+            gid = _load_group(cur, aid, req.groupId)
+            find = "SELECT id, group_id, parameters FROM badge_commands WHERE activity_id=%s AND request_id=%s"
+            cur.execute(find, (aid, req.requestId))
+            row = cur.fetchone()
+            if not row:
+                if status != "ACTIVE":
+                    raise HTTPException(status_code=409, detail="活動不在進行中，不能抽人")
+                groups = _group_and_below(cur, aid, gid) if gid else None
+                pool = [p for p in _participants(cur, aid)
+                        if p["problem"] is None and (groups is None or p["groupId"] in groups)]
+                if not pool:
+                    raise HTTPException(status_code=409, detail="沒有符合條件的人：要已報到，而且名牌在線、已顯示本人的資料")
+                pick = secrets.choice(pool)
+                cur.execute("SELECT nextval('badge_commands_id_seq')")
+                n = cur.fetchone()[0]
+                cur.execute(
+                    "INSERT INTO badge_commands (id, command_id, activity_id, request_id, group_id, participant_id,"
+                    "   username, machine_id, assignment_id, command_type, parameters, created_by, expires_at, deadline_at)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s,"
+                    "   NOW() + %s * INTERVAL '1 second', NOW() + %s * INTERVAL '1 second')"
+                    " ON CONFLICT (activity_id, request_id) DO NOTHING",
+                    (n, f"CMD-{n:04d}", aid, req.requestId, gid, pick["id"], pick["username"], pick["machineId"],
+                     pick["assignmentId"], req.commandType, json.dumps(params), user["username"], COMMAND_TTL_SECONDS,
+                     COMMAND_TTL_SECONDS + params["durationMs"] / 1000 + COMMAND_GRACE_SECONDS))
+                cur.execute(find, (aid, req.requestId))
+                row = cur.fetchone()
+            if (row[1], row[2]) != (gid, params):
+                raise HTTPException(status_code=409, detail="這個 requestId 已用在另一次抽選，請換一個")
+    return _send_command(row[0])
+
+
+def _send_command(cid: int) -> dict:
+    def load(cur):
+        cur.execute("SELECT b.command_id, b.participant_id, mc.device_uuid, b.status, b.sent_at, b.expires_at,"
+                    "       b.expires_at > NOW(), mc.serial, b.command_type, b.assignment_id, b.parameters, b.machine_id"
+                    " FROM badge_commands b JOIN machines mc ON mc.id = b.machine_id WHERE b.id=%s", (cid,))
+        return cur.fetchone()
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            machine_id = load(cur)[11]
+    with _machine_lock(machine_id):
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                c = load(cur)
+        if c[4] is None:
+            if c[3] != "PENDING" or not c[6]:
+                raise HTTPException(status_code=409, detail="上次抽選沒有送達名牌，已經過期，請重新抽一次")
+            try:
+                _publish(_device_topic(c[7], "commands/request"), {
+                    "commandId": c[0], "commandType": c[8], "assignmentId": c[9], "parameters": c[10],
+                    "expiresAt": _unix(c[5])})
+            except BrokerError as e:
+                # Still PENDING: the same requestId tries again, same badge, until it expires.
+                with get_db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("UPDATE badge_commands SET error_code=%s, updated_at=NOW()"
+                                    " WHERE id=%s AND status='PENDING'", (e.code, cid))
+                raise
+            with get_db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE badge_commands SET sent_at=COALESCE(sent_at, NOW()), updated_at=NOW(),"
+                                "   error_code = CASE WHEN status='PENDING' THEN NULL ELSE error_code END,"
+                                "   status = CASE WHEN status='PENDING' THEN 'MESSAGE_SENT' ELSE status END"
+                                " WHERE id=%s", (cid,))
+                    c = load(cur)
+    return {"commandId": c[0], "participantId": _pub("participant", c[1]), "deviceId": str(c[2]), "status": c[3]}
 
 
 # ------------------------------------------------------------------ upload
