@@ -56,6 +56,15 @@ def _str(s):
     return struct.pack(">H", len(b)) + b
 
 
+def _stop_listening(srv):
+    """On Linux, close() alone keeps the port taken while another thread sits in accept()."""
+    try:
+        srv.shutdown(socket.SHUT_RDWR)
+    except OSError:          # Windows and macOS: a listener has nothing to shut down
+        pass
+    srv.close()
+
+
 def _matches(pattern, topic):
     p, t = pattern.split("/"), topic.split("/")
     return len(p) == len(t) and all(a in ("+", b) for a, b in zip(p, t))
@@ -215,7 +224,7 @@ class Broker:
 
     def drop_platform(self):
         """The broker goes away: no new connections either, until come_back()."""
-        self._servers[0].close()
+        _stop_listening(self._servers[0])
         with self._lock:
             for c in [c for c in self.clients if c.is_platform]:
                 c.sock.shutdown(socket.SHUT_RDWR)
@@ -228,7 +237,7 @@ class Broker:
 
     def close(self):
         for s in self._servers:
-            s.close()
+            _stop_listening(s)
         with self._lock:
             for c in list(self.clients):
                 c.sock.close()
