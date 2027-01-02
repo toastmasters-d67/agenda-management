@@ -23,6 +23,7 @@ EntrepreneurAgenda/
 │   ├── agenda/               # 議程表產生器（公開網址是 /index，見 next.config.mjs）
 │   ├── roles/                # 角色安排（多場例會 × 角色矩陣，角色來自 lib/meetingRoles.json）
 │   ├── social/               # 社群發文
+│   ├── email/                # Email 行銷（編輯器、名單、寄送結果）
 │   ├── member/               # 會員管理
 │   ├── club/                 # 分會管理（品牌、版型設定、社群帳號、分會 AI 金鑰）
 │   ├── machines/             # 機台管理（電子名牌配對、綁定會員）
@@ -854,6 +855,42 @@ IG 的取得方式是**從粉專身上取**（`instagram_business_account`），
 
 左側草稿清單，右側編輯區：標題／狀態（草稿・待發布・已發布）／綁定例會 → AI 產生文案 → 主文案 → 各平台分頁（可各自關閉、即時字數、規則警告、一鍵複製）→ 圖片（手動上傳或 AI 生圖）。綁定例會之後，AI 會讀那場議程的日期、主題、講者、題目、單元當素材，不會自己編造沒給的資訊。
 
+## Email 行銷（`/email`）
+
+寫信給會員與來賓，用各分會自己的 Microsoft 365 信箱寄出。分會管理員以上。
+
+- **內容是區塊，不是 HTML**（標題、文字、圖片、按鈕、例會資訊、講者、分隔線）。`api/_mail.py` 的 `clean_blocks` 決定有哪些區塊，`render` 把它們轉成信件 HTML 與純文字版；編輯頁的預覽也是呼叫同一支，所以看到的就是寄出的。版面用表格與行內樣式，因為 Windows 版 Outlook 用 Word 排版。新增一種區塊：改 `clean_block`、`render`，以及 `app/email/EmailEditor.js` 的 `KINDS` 與 `BlockForm`。
+- **起點**：邀請／回顧／電子報範本（可帶入例會的主題、時間、地點、講者）、社群貼文（待核可或已退回的不能用）、複製舊信。AI 文案沿用社群發文的受控流程：在 `/social` 產生並核可後，用「用社群貼文」轉成信。範本裡的「（請填寫…）」沒改掉就不能寄。
+- **收件人**：會員直接讀 `users.email`；來賓在 `email_contacts`，可用標籤篩選。加入來賓要勾選「同意收到」。
+- **退訂**：`email_suppressions` 是獨立的表，刪除或重新匯入來賓都不會讓退訂的人再收到信。每封寄出前會再查一次。信裡的退訂連結免登入，打開後要按一次按鈕（信箱的掃描程式會自動打開連結）；標頭另有 RFC 8058 一鍵退訂。寄過的信不能刪除，因為退訂連結要靠它。
+- **寄送前確認**：`preflight` 回傳人數、問題與 `confirm` 代碼；`send` 要帶回同一個代碼，內容或名單在確認後變動就會被拒絕。
+- **佇列**：按下寄出時為每位收件人建一列 `email_recipients`，背景執行緒（`_mail_worker`）一封一封寄，間隔 2.1 秒（Microsoft 365 每個信箱每分鐘 30 封）。寄之前先在資料庫標成 `sending`；連線中斷或伺服器在途中重啟，結果不明的標成 `unknown`，**不會自動重寄**。設定或權限錯誤會暫停整封信，修好後按「繼續寄送」。
+- **只有長駐的站台能寄**（樹莓派）。Vercel 上只能編輯。本機設了 `MAIL_*` 而資料庫指到正式庫時，本機也會開始寄正式的信，請避免。
+- **成效**：點擊經過 `/api/email/c/{token}/{n}`，只會轉到那封信裡的第 n 個連結。不追蹤開信。退信會寄到分會的寄件信箱，系統不讀。
+
+### 設定 Microsoft 365
+
+1. Entra 系統管理中心另外註冊一個 App（只限這個租戶，**不要和登入用的共用**），建立用戶端密碼。密碼會過期，到期前要更新 `.env`。
+2. **不要**在「API 權限」加 `Mail.Send` 應用程式權限：那會允許它用租戶裡任何信箱寄信。改在 Exchange Online 限定信箱：
+
+```powershell
+Connect-ExchangeOnline
+# 兩個 ID 都從「企業應用程式」頁複製（不是「應用程式註冊」頁的物件識別碼）
+New-ServicePrincipal -AppId <應用程式識別碼> -ObjectId <企業應用程式的物件識別碼> -DisplayName "Club Mail"
+# 每個分會的寄件信箱做一次
+Set-Mailbox club@example.org -CustomAttribute1 "ClubMail"
+New-ManagementScope -Name "Club Mail Senders" -RecipientRestrictionFilter "CustomAttribute1 -eq 'ClubMail'"
+New-ManagementRoleAssignment -App <企業應用程式的物件識別碼> -Role "Application Mail.Send" -CustomResourceScope "Club Mail Senders"
+# 應該看到 InScope = True；換一個不該開放的信箱應該是 False
+Test-ServicePrincipalAuthorization -Identity <企業應用程式的物件識別碼> -Resource club@example.org
+```
+
+3. 樹莓派的 `.env` 填 `MAIL_TENANT_ID`、`MAIL_CLIENT_ID`、`MAIL_CLIENT_SECRET`、`MAIL_SENDER_DOMAIN`，重建 api 容器。權限生效可能要等 30 分鐘到 2 小時。
+4. 網域的 DNS 要有 SPF、DKIM（Microsoft 365 Defender 裡啟用）與 DMARC，否則容易進垃圾信。
+5. 系統管理員在 `/email` 的「寄件設定」替每個分會填寄件信箱，再寄一封測試信。
+
+---
+
 ## Pathways 路徑管理（`/pathways`）
 
 議程編輯器與角色安排頁的「學習路徑／等級／專案名稱」下拉選單，資料都來自 DB（migration `0013`），由系統管理員在 `/pathways` 維護，Toastmasters 調整 Pathways 時不用改程式。
@@ -987,7 +1024,7 @@ https://<你的網域>/api/mcp
 | `get_roles` | `posts:read` | 角色安排表：分會接下來（或指定範圍）每場已安排的角色 |
 | `assign_roles` | `agendas:write` | 用角色安排頁的角色 id（`tme`、`speech2`、`evaluator1`…）安排一場的角色。人名比對會員名單改成名單寫法，版型沒有的角色略過，`""` 清空 |
 | `import_roles_sheet` | `agendas:write` | 角色安排頁的「從 Google Sheet 匯入」，一次匯整個日期範圍。預設只補空白、不建立議程；`overwrite`、`create_missing` 開啟對應行為；只有會議編號的欄視為空檔跳過 |
-| `list_members` | `posts:read` | 分會會員的中英文名與等級（不含帳號、Email），安排角色時對照人名用 |
+| `list_members` | `posts:read` | 分會會員的中英文名與等級，安排角色時對照人名用。分會管理員以上另有帳號（配對名牌、活動用）；Email 要用 `list_accounts` |
 | `get_club` | `posts:read` | 分會設定（只回傳議程用欄位；`meta_app_id` 等其他設定不回傳） |
 | `update_club` | `clubs:write` | 修改分會欄位與版型設定，只改有給的；`settings` 給 `null` 刪除。**分會管理員以上，分會管理員只能改自己的分會**（與 `PUT /api/clubs/{id}` 同規則） |
 | `create_club` | `clubs:write` | 建立分會。限系統管理員 |
@@ -999,9 +1036,26 @@ https://<你的網域>/api/mcp
 | `list_machines` | `posts:read` | 電子名牌機台與綁定的會員。分會管理員以上 |
 | `pair_machine` / `update_machine` | `clubs:write` | 用配對碼綁定名牌；改名、換綁、解除綁定、停用／恢復（可帶 `reason`、`description`）。分會管理員以上 |
 | `retire_machine` | `clubs:write` | 永久除役名牌。第一次呼叫只回傳要除役的機台，帶 `confirm_serial`（序號）才會執行。分會管理員以上 |
+| `get_my_badge` / `update_my_badge` | `posts:read` / `clubs:write` | 使用者自己的名牌：查看、只改有給的欄位。任何會員 |
+| `resend_badge` | `clubs:write` | 把名牌目前的內容再送一次。分會管理員以上 |
+| `list_activities` / `get_activity` | `posts:read` | 活動抽人：活動清單；參加者、報到、組別、抽選結果。分會管理員以上 |
+| `save_activity` / `save_activity_group` / `update_activity_people` | `clubs:write` | 新增、改名、開始／結束活動；組別；加入、報到、分組、移出（用帳號指定人）。分會管理員以上 |
+| `delete_activity` | `clubs:write` | 第一次呼叫只回傳內容，帶 `confirm_name` 才刪除 |
+| `draw_activity` | `clubs:write` | 抽一位讓名牌亮燈；重試帶同一個 `request_id` 不會重抽 |
+| `get_pathways` / `update_pathways` | `posts:read` / `clubs:write` | Pathways 目錄；修改是合併有給的部分。修改限系統管理員 |
+| `list_accounts` | `members:write` | 會員帳號、Email、審核狀態。分會管理員以上 |
+| `create_members` / `update_member` / `approve_member` / `add_club_member` | `members:write` | 建立（隨機臨時密碼，首次登入強制更改）、修改、核准註冊、把現有帳號加進分會。與網頁同規則 |
+| `remove_member` | `members:write` | 移除會員或拒絕註冊；帶 `confirm_username` 才執行 |
+| `set_member_clubs` | `members:write` | 設定一個人所屬的全部分會。限系統管理員 |
+| `list_emails` / `get_email` / `create_email` / `update_email` / `delete_email` | `email:write` | Email 行銷的信件，`blocks` 格式與編輯頁相同。分會管理員以上 |
+| `list_email_contacts` / `save_email_contacts` / `delete_email_contact` / `email_settings` | `email:write` | 來賓名單與寄件設定（寄件信箱限系統管理員） |
+| `send_test_email` / `control_email` | `email:send` | 測試信（只能寄給自己或本分會會員）；暫停、繼續、停止、重寄失敗的人 |
+| `send_email` | `email:send` | 第一次呼叫只回傳人數與確認碼，帶 `confirm` 才寄出或排程 |
 | `delete_post` | `posts:write` | 從系統刪除一則貼文（草稿或已發布的都可以），與網頁的刪除相同。只刪系統紀錄，已發到社群平台上的貼文不受影響——本系統不管理發布之後的社群貼文 |
 
-- **所有 scope 都公開宣告**（`scopes_supported` 與 401 挑戰都列出），所以客戶端會一起請求；但同意畫面上 `publish` 預設**不勾**，並標示「公開且無法收回」，要使用者自己勾。客戶端沒指定 scope 時給 `posts:read posts:write agendas:write ai:generate`。
+- **所有 scope 都公開宣告**（`scopes_supported` 與 401 挑戰都列出），所以客戶端會一起請求；但同意畫面上 `MCP_SENSITIVE_SCOPES`（`publish`、`email:send`、`members:write`）預設**不勾**，要使用者自己勾。客戶端沒指定 scope 時給 `MCP_DEFAULT_SCOPES`（不含這三個）。
+  - 會影響別人或讀到個資的新工具要用**新的 scope**，不要掛在舊的底下，否則已授權的客戶端會在沒有人同意的情況下多出這些能力。
+  - 刻意不提供 MCP 工具、只能在網頁做的：重設密碼、AI 金鑰、社群帳號連接、刪除分會。
   - `agendas:write`、`clubs:write` 是後來加的：在它之前授權的客戶端呼叫這些工具會收到 403 補授權挑戰。有些客戶端（例如 Codex）收到後不會自己帶使用者回同意畫面，重新加入伺服器也會沿用舊憑證——要在「設定 → 已授權的應用程式」撤銷舊授權，客戶端下次呼叫拿到 401 才會重新走授權。
 - **分會管理工具只開放系統管理員**，與網頁一致（分會管理頁、`/api/clubs` 寫入都限 `system_admin`）。能改的欄位是分會管理頁會編輯的那些：分會本身的欄位，加上各版型 manifest（`lib/agendaTemplates.js` 的 `settings`）宣告的設定。`clubs.settings` 裡的其他鍵（Meta／Threads app id）屬於其他畫面，不讀也不寫。刪除分會沒有開放給 MCP。
 - **角色安排工具**讀寫的就是 `agendas.data`（角色安排頁本來就沒有獨立的儲存），角色 id 與規則和頁面相同；`assign_roles` 只收角色欄位與場次／主題，日期、地點請用 `update_agenda`。
@@ -1142,6 +1196,8 @@ https://<你的網域>/api/mcp
 | `R2_PUBLIC_URL` | R2 Public Development URL（`https://pub-xxx.r2.dev`） |
 | `CREDENTIALS_SECRET_KEY` | 加密 AI 金鑰與 Meta App Secret 的主密鑰（`openssl rand -base64 32`）。**未設定時儲存金鑰會直接失敗**，不會以明文落地 |
 | `MS_CLIENT_ID` / `MS_CLIENT_SECRET` | Microsoft 登入用的 Entra App（見「Microsoft 帳號登入」）。**選填**：沒設就不顯示 Microsoft 按鈕 |
+| `MAIL_TENANT_ID`／`MAIL_CLIENT_ID`／`MAIL_CLIENT_SECRET` | 選填，Email 行銷寄信用的 Entra App（見「Email 行銷」）。只設在長駐的站台 |
+| `MAIL_SENDER_DOMAIN` | 選填，同上：寄件信箱的網域，例如 `toastmasters.org.tw` |
 | `MCP_TOKEN_SECRET` | 簽 MCP access token 的密鑰（`python -c "import secrets; print(secrets.token_urlsafe(48))"`）。**必須和 `JWT_SECRET` 不同**；正式站與預覽站建議各用一把。未設定時 MCP 與 OAuth 端點回 503，其他功能不受影響 |
 | `DEVICE_BOOTSTRAP_KEY` | 選填，電子名牌的 MQTT 註冊用：和韌體約定的 64 字元固定字串（見「機台管理」） |
 | `DEVICE_JWT_PRIVATE_KEY_FILE` | 選填，同上：簽裝置 JWT 的 RSA 私鑰檔（`device-jwt-private.pem`）的路徑 |
@@ -1471,6 +1527,7 @@ DATABASE_URL=postgresql://user:pass@ep-xxx-pooler.../neondb?sslmode=require
 | `/index` | `app/agenda/page.js` | 議程表產生器，即時預覽並可匯出 PDF / JPG | 任何登入用戶 |
 | `/roles` | `app/roles/page.js` | 角色安排，多場例會 × 角色矩陣，人選可下拉選取或自由輸入 | `club_admin`（寫入） |
 | `/social` | `app/social/page.js` | 社群發文，AI 產生文案／生圖、海報版型、各平台版本與規則檢查、發布；個人與分會共用 AI 金鑰也在這裡設定 | `club_admin`（寫入） |
+| `/email` | `app/email/page.js` | Email 行銷：區塊編輯器與預覽、來賓名單、寄送與排程、寄送結果與點擊、寄件設定 | `club_admin` |
 | `/member` | `app/member/page.js` | 會員管理，新增、編輯（含 Email）、批量匯入、審核、重設密碼、移除會員；system_admin 另可設定角色與所屬分會 | `club_admin`（寫入） |
 | `/club` | `app/club/page.js` | 分會管理：新增／刪除分會、品牌、版型設定、社群帳號（Meta App）設定 | `system_admin`；`club_admin` 只看到並編輯自己的分會，不能新增／刪除 |
 | `/machines` | `app/machines/page.js` | 機台管理：輸入名牌上的配對碼綁定會員、換綁、解除綁定、停用／恢復／除役（需選原因）、刪除；系統管理員可指定機台所屬分會；顯示型號、韌體與最後上線時間 | `club_admin` |
@@ -1787,6 +1844,8 @@ CREATE TABLE agendas (
 | `machine_events` | `0031` | 機台停用、恢復、除役的紀錄：原因、說明、操作者、時間 |
 | `machine_operations` | `0032` | 每次送給名牌的 `REGISTER`／`PROFILE_UPDATE`：operationId、狀態、錯誤代碼、期限 |
 | `activities`、`activity_groups`、`activity_participants` | `0032` | 活動（`DRAFT`／`ACTIVE`／`FINISHED`）、多層組別、參加者與報到時間。`club_id` 是 NULL 表示跨分會（`0033`） |
+| `email_campaigns`、`email_recipients` | `0034` | Email 行銷的信件（內容 `blocks`）與每位收件人的寄送狀態、點擊；後者也是寄送佇列 |
+| `email_contacts`、`email_suppressions`、`club_email_settings` | `0034` | 來賓名單（標籤、來源、同意時間）、退訂名單、各分會寄件信箱 |
 | `badge_commands` | `0032` | 每次抽人亮燈：抽到誰、哪台名牌、狀態。`(activity_id, request_id)` 唯一，重送不會重抽 |
 | `club_memberships` | `0019` | 多分會會籍：`username`、`club_id`、`role`（`club_admin`／`club_member`，在該分會的角色）。主鍵 `(username, club_id)`，刪帳號或分會時一併刪除。`users.club_id`／`users.role` 是主要分會的鏡像 |
 | `oauth_refresh_tokens` | `0015`、`0016`、`0018`、`0019` | MCP 的「授權」本身。`active_club_id`：`switch_club` 選的目前分會（空值＝主要分會）。`grant_id` 固定識別碼；`token_hash` 目前這把 refresh token 的雜湊（每次使用輪換）、`prev_token_hash` 上一把（用來偵測重複使用）；`client_name` 同意時的客戶端名稱、`revoked_at` 撤銷時間、`last_used_at` 最後使用時間、`expires_at` 閒置到期（60 天，每次使用往後延） |

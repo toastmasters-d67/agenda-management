@@ -200,7 +200,9 @@ async def _lifespan(_app):
         await run_in_threadpool(_mqtt_start)
     except Exception as e:
         print(f"[mqtt] not started: {type(e).__name__}: {e}")
+    _mail_start()
     yield
+    _mail_stop.set()
     await run_in_threadpool(_mqtt_stop)
 
 
@@ -3199,7 +3201,7 @@ def _load_group(cur, aid: int, group_id: Optional[str]) -> Optional[int]:
     return gid
 
 
-def _clean_name(name: str) -> str:
+def _required_name(name: str) -> str:
     name = name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="請填寫名稱")
@@ -3252,7 +3254,7 @@ def create_activity(req: ActivityCreateRequest, user: dict = Depends(require_clu
                 if not cur.fetchone():
                     raise HTTPException(status_code=400, detail="找不到此分會")
             cur.execute("INSERT INTO activities (club_id, name, created_by) VALUES (%s, %s, %s) RETURNING id",
-                        (club_id, _clean_name(req.name), user["username"]))
+                        (club_id, _required_name(req.name), user["username"]))
             return {"activityId": _pub("activity", cur.fetchone()[0])}
 
 
@@ -3287,7 +3289,7 @@ def update_activity(activity_id: str, req: ActivityUpdateRequest, user: dict = D
         with conn.cursor() as cur:
             aid, _, name, status = _load_activity(cur, activity_id, user)
             cur.execute("UPDATE activities SET name=%s, status=%s WHERE id=%s",
-                        (_clean_name(req.name) if req.name is not None else name, req.status or status, aid))
+                        (_required_name(req.name) if req.name is not None else name, req.status or status, aid))
     return {"ok": True}
 
 
@@ -3305,7 +3307,7 @@ def create_group(activity_id: str, req: GroupRequest, user: dict = Depends(requi
         with conn.cursor() as cur:
             aid = _load_activity(cur, activity_id, user, editing=True)[0]
             cur.execute("INSERT INTO activity_groups (activity_id, parent_id, name) VALUES (%s, %s, %s) RETURNING id",
-                        (aid, _load_group(cur, aid, req.parentId), _clean_name(req.name)))
+                        (aid, _load_group(cur, aid, req.parentId), _required_name(req.name)))
             return {"groupId": _pub("group", cur.fetchone()[0])}
 
 
@@ -3316,7 +3318,7 @@ def rename_group(activity_id: str, group_id: str, req: GroupRequest,
         with conn.cursor() as cur:
             aid = _load_activity(cur, activity_id, user, editing=True)[0]
             cur.execute("UPDATE activity_groups SET name=%s WHERE id=%s",
-                        (_clean_name(req.name), _load_group(cur, aid, group_id)))
+                        (_required_name(req.name), _load_group(cur, aid, group_id)))
     return {"ok": True}
 
 
@@ -6509,6 +6511,817 @@ _JOB_RUNNERS["publish"] = _run_publish_job
 
 
 # ==================================================================
+# EMAIL（Email 行銷）
+# ==================================================================
+# A club's emails to its members and guests, sent from the club's own mailbox
+# through Microsoft 365. What an email looks like and the call to Microsoft are
+# in api/_mail.py; here are the data, the rules and the queue.
+#
+# - Every copy is one email_recipients row, created when someone confirms the
+#   send. A background thread (_mail_worker) sends them one by one, slower than
+#   Microsoft 365's 30 a minute. Only where the process stays up: on Vercel
+#   emails can be written but not sent.
+# - A copy is claimed in the database before it goes out, and one whose outcome
+#   is not known becomes 'unknown' and is never repeated by itself: a missing
+#   newsletter is better than two.
+# - Sending takes a `confirm` code from the preview of that very email to those
+#   very people. Change either and the code no longer fits.
+from api import _mail
+
+MAIL_GAP_SECONDS = 2.1              # < 30 messages a minute
+MAIL_STALE = "10 minutes"           # a claimed copy nobody reported back on
+MAIL_MAX_RECIPIENTS = 1000
+_mail_client = _mail.from_env()
+_mail_stop = __import__("threading").Event()
+_mail_wake = __import__("threading").Event()
+
+
+def _mail_sender_domain() -> str:
+    return os.getenv("MAIL_SENDER_DOMAIN", "").strip().lower().lstrip("@")
+
+
+def _mail_base() -> str:
+    return (os.getenv("PUBLIC_BASE_URL") or "").rstrip("/")
+
+
+def _mail_unavailable() -> str:
+    """Why this server cannot send ('' when it can)."""
+    if os.getenv("VERCEL"):
+        return "這個站台只能編輯信件，請到正式站寄送"
+    if _mail_client is None or not _mail_sender_domain():
+        return "伺服器還沒有設定 Microsoft 365 寄信，請聯絡系統管理員"
+    if not _mail_base():
+        return "伺服器還沒有設定 PUBLIC_BASE_URL，無法產生退訂連結"
+    return ""
+
+
+def _mail_bad(fn, *args):
+    try:
+        return fn(*args)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+def _email_club(user: dict, club_id: Optional[int]) -> int:
+    cid = _social_scope(user, club_id)
+    if cid is None:
+        raise HTTPException(status_code=400, detail="請先選擇分會")
+    return cid
+
+
+class EmailSettingsRequest(BaseModel):
+    sender_email: Optional[str] = None       # system admins only
+    sender_name:  Optional[str] = Field(None, max_length=100)
+    reply_to:     Optional[str] = None
+    footer:       Optional[str] = Field(None, max_length=500)
+
+
+class EmailCreateRequest(BaseModel):
+    club_id:   Optional[int] = None
+    template:  str = "blank"                 # blank | invite | recap | newsletter
+    agenda_id: Optional[int] = None
+    post_id:   Optional[int] = None          # start from a social post
+    copy_of:   Optional[int] = None          # start from an earlier email
+
+
+class EmailUpdateRequest(BaseModel):
+    subject:   Optional[str] = Field(None, max_length=200)
+    preheader: Optional[str] = Field(None, max_length=200)
+    agenda_id: Optional[int] = None
+    blocks:    Optional[List[Any]] = None
+    design:    Optional[Dict[str, Any]] = None
+    audience:  Optional[Dict[str, Any]] = None
+
+
+class EmailRenderRequest(BaseModel):
+    club_id:   Optional[int] = None
+    subject:   str = ""
+    preheader: str = ""
+    blocks:    List[Any] = []
+    design:    Dict[str, Any] = {}
+
+
+class EmailTestRequest(BaseModel):
+    to: Optional[str] = None
+
+
+class EmailSendRequest(BaseModel):
+    confirm:      str
+    scheduled_at: Optional[str] = None       # ISO 8601; no zone = Taipei
+
+
+class EmailActionRequest(BaseModel):
+    action: str                              # pause | resume | stop | retry_failed
+
+
+class ContactItem(BaseModel):
+    email: str
+    name:  str = ""
+    tags:  Optional[List[str]] = None
+
+
+class ContactsRequest(BaseModel):
+    club_id:  Optional[int] = None
+    contacts: List[ContactItem] = Field(min_length=1, max_length=2000)
+    source:   str = Field("", max_length=200)
+    consent:  bool = False                   # these people agreed to be mailed
+
+
+# ------------------------------------------------------------------ settings
+def _email_settings(cur, club_id: int) -> dict:
+    cur.execute("SELECT c.name, c.name_zh, c.logo_url, s.sender_email, s.sender_name, s.reply_to, s.footer"
+                " FROM clubs c LEFT JOIN club_email_settings s ON s.club_id = c.id WHERE c.id=%s", (club_id,))
+    r = cur.fetchone()
+    if r is None:
+        raise HTTPException(status_code=404, detail="找不到這個分會")
+    name = r[1] or r[0]
+    return {"clubId": club_id, "clubName": name, "logo": r[2] or "", "senderEmail": r[3] or "",
+            "senderName": r[4] or "", "replyTo": r[5] or "", "footer": r[6] or ""}
+
+
+def _email_brand(s: dict) -> dict:
+    logo = s["logo"] if re.match(r"^https?://", s["logo"]) and _mail.mail_image(s["logo"]) else ""
+    return {"name": s["clubName"], "logo": logo, "footer": s["footer"]}
+
+
+_email_image_sizes: dict = {}   # url -> (size or None, when a failure may be retried)
+
+
+def _email_image_size(url: str):
+    """(width, height) as shown, or None. Remembered, so 100 recipients cost one download."""
+    hit = _email_image_sizes.get(url)
+    if hit and (hit[0] or hit[1] > time.monotonic()):
+        return hit[0]
+    size = None
+    try:
+        import io
+        from PIL import Image
+        key = _store_key(url)
+        with Image.open(io.BytesIO(_store_get(key)[0] if key else _download_image(url))) as img:
+            size = img.size[::-1] if img.getexif().get(274, 1) >= 5 else img.size   # 274: turned by the camera
+    except Exception as e:
+        print(f"[email] cannot read the size of an image: {type(e).__name__}", flush=True)
+    if len(_email_image_sizes) > 500:
+        _email_image_sizes.clear()
+    _email_image_sizes[url] = (size, time.monotonic() + 600)
+    return size
+
+
+@app.get("/api/email-settings")
+def get_email_settings(club_id: Optional[int] = Query(None), user: dict = Depends(require_club_admin_or_above)):
+    cid = _email_club(user, club_id)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            out = _email_settings(cur, cid)
+            cur.execute("SELECT email FROM users WHERE username=%s", (user["username"],))
+            out["myEmail"] = (cur.fetchone() or [None])[0] or ""
+    return {**out, "senderDomain": _mail_sender_domain(), "unavailable": _mail_unavailable(),
+            "canSetSender": user["role"] == "system_admin"}
+
+
+@app.put("/api/email-settings")
+def update_email_settings(req: EmailSettingsRequest, club_id: Optional[int] = Query(None),
+                          user: dict = Depends(require_club_admin_or_above)):
+    cid = _email_club(user, club_id)
+    sent = req.model_fields_set
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            now = _email_settings(cur, cid)
+            sender = now["senderEmail"]
+            if "sender_email" in sent and (_normalize_email(req.sender_email) or "") != sender:
+                # The app may send as any mailbox it was granted: a club picking
+                # its own address could write as another club.
+                if user["role"] != "system_admin":
+                    raise HTTPException(status_code=403, detail="寄件信箱要由系統管理員設定")
+                sender = _normalize_email(req.sender_email) or ""
+                domain = _mail_sender_domain()
+                if sender and domain and not sender.endswith("@" + domain):
+                    raise HTTPException(status_code=400, detail=f"寄件信箱要是 @{domain} 的地址")
+            pick = lambda k, old: (getattr(req, k) or "").strip() if k in sent else old
+            reply = (_normalize_email(req.reply_to) or "") if "reply_to" in sent else now["replyTo"]
+            try:
+                cur.execute(
+                    "INSERT INTO club_email_settings (club_id, sender_email, sender_name, reply_to, footer)"
+                    " VALUES (%s,%s,%s,%s,%s) ON CONFLICT (club_id) DO UPDATE SET sender_email=EXCLUDED.sender_email,"
+                    " sender_name=EXCLUDED.sender_name, reply_to=EXCLUDED.reply_to, footer=EXCLUDED.footer,"
+                    " updated_at=NOW()",
+                    (cid, sender, pick("sender_name", now["senderName"]), reply, pick("footer", now["footer"])))
+            except psycopg2.errors.UniqueViolation:
+                raise HTTPException(status_code=400, detail="這個寄件信箱已經給另一個分會使用")
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ the mailing list
+def _clean_tags(tags) -> list:
+    out = [re.sub(r"\s+", " ", str(t)).strip()[:30] for t in (tags or [])]
+    return list(dict.fromkeys(t for t in out if t))[:20]
+
+
+@app.get("/api/email-contacts")
+def list_email_contacts(club_id: Optional[int] = Query(None), user: dict = Depends(require_club_admin_or_above)):
+    cid = _email_club(user, club_id)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT c.id, c.email, c.name, c.tags, c.source, c.consent_at, s.email IS NOT NULL"
+                        " FROM email_contacts c LEFT JOIN email_suppressions s"
+                        "   ON s.club_id = c.club_id AND s.email = c.email"
+                        " WHERE c.club_id=%s ORDER BY c.id DESC", (cid,))
+            contacts = [{"id": r[0], "email": r[1], "name": r[2], "tags": r[3] or [], "source": r[4],
+                         "consentAt": _iso(r[5]), "unsubscribed": r[6]} for r in cur.fetchall()]
+            cur.execute("SELECT COUNT(*), COUNT(u.email), COUNT(s.email) FROM club_memberships m"
+                        " JOIN users u USING (username)"
+                        " LEFT JOIN email_suppressions s ON s.club_id = m.club_id AND s.email = lower(u.email)"
+                        " WHERE m.club_id=%s AND u.status <> 'pending'", (cid,))
+            total, with_email, unsubscribed = cur.fetchone()
+    return {"contacts": contacts, "tags": sorted({t for c in contacts for t in c["tags"]}),
+            "members": {"total": total, "withEmail": with_email, "unsubscribed": unsubscribed}}
+
+
+@app.post("/api/email-contacts")
+def save_email_contacts(req: ContactsRequest, user: dict = Depends(require_club_admin_or_above)):
+    """
+    Add people, or update those already listed (by address): a name or tags
+    left out keep what is stored. Someone who unsubscribed stays unsubscribed.
+    """
+    cid = _email_club(user, req.club_id)
+    if not req.consent:
+        raise HTTPException(status_code=400, detail="請先確認這些人同意收到分會的 Email")
+    rows, bad = {}, []
+    for c in req.contacts:
+        try:
+            email = _normalize_email(c.email)
+        except HTTPException:
+            email = None
+        if email:
+            rows[email] = c
+        else:
+            bad.append(c.email.strip()[:100] or "（空白）")
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            added = 0
+            for email, c in rows.items():
+                tags = None if c.tags is None else json.dumps(_clean_tags(c.tags), ensure_ascii=False)
+                cur.execute(
+                    "INSERT INTO email_contacts AS t (club_id, email, name, tags, source, created_by)"
+                    " VALUES (%s,%s,%s,COALESCE(%s::jsonb,'[]'::jsonb),%s,%s)"
+                    " ON CONFLICT (club_id, email) DO UPDATE SET name=COALESCE(NULLIF(EXCLUDED.name,''), t.name),"
+                    " tags=COALESCE(%s::jsonb, t.tags) RETURNING (xmax = 0)",
+                    (cid, email, c.name.strip()[:100], tags, req.source.strip(), user["username"], tags))
+                added += bool(cur.fetchone()[0])
+            cur.execute("SELECT COUNT(*) FROM email_suppressions WHERE club_id=%s AND email = ANY(%s)",
+                        (cid, list(rows)))
+            unsubscribed = cur.fetchone()[0]
+    return {"added": added, "updated": len(rows) - added, "invalid": bad, "unsubscribed": unsubscribed}
+
+
+@app.delete("/api/email-contacts/{contact_id}")
+def delete_email_contact(contact_id: int, user: dict = Depends(require_club_admin_or_above)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM email_contacts WHERE id=%s AND (%s OR club_id=%s)",
+                        (contact_id, user["role"] == "system_admin", user["club_id"]))
+            if not cur.rowcount:
+                raise HTTPException(status_code=404, detail="找不到這位聯絡人")
+    return {"ok": True}
+
+
+def _clean_audience(a) -> dict:
+    """Who an email is for: members, and/or guests (all, or with any of some tags)."""
+    a = a if isinstance(a, dict) else {}
+    return {"members": a.get("members") is True, "contacts": a.get("contacts") is True,
+            "tags": _clean_tags(a.get("tags") if isinstance(a.get("tags"), list) else [])}
+
+
+def _email_audience(cur, club_id: int, audience: dict) -> list:
+    """[(email, name)], one per address, without anyone who unsubscribed."""
+    a, people = _clean_audience(audience), {}
+    if a["members"]:
+        cur.execute("SELECT lower(u.email), COALESCE(NULLIF(u.name_zh,''), u.name_en, '') FROM club_memberships m"
+                    " JOIN users u USING (username) WHERE m.club_id=%s AND u.status <> 'pending'"
+                    "   AND u.email IS NOT NULL ORDER BY u.username", (club_id,))
+        people.update(cur.fetchall())
+    if a["contacts"]:
+        cur.execute("SELECT email, name FROM email_contacts WHERE club_id=%s"
+                    " AND (%s OR jsonb_exists_any(tags, %s)) ORDER BY id", (club_id, not a["tags"], a["tags"]))
+        for email, name in cur.fetchall():
+            people.setdefault(email, name)
+    cur.execute("SELECT email FROM email_suppressions WHERE club_id=%s", (club_id,))
+    for (email,) in cur.fetchall():
+        people.pop(email, None)
+    return list(people.items())
+
+
+# ------------------------------------------------------------------ emails
+_EMAIL_COLS = ("c.id, c.club_id, c.agenda_id, c.subject, c.preheader, c.blocks, c.design, c.audience, c.status,"
+               " c.error, c.scheduled_at, c.started_at, c.finished_at, c.created_by, c.sent_by, c.updated_at")
+
+
+def _email_row(r) -> dict:
+    return {"id": r[0], "clubId": r[1], "agendaId": r[2], "subject": r[3], "preheader": r[4], "blocks": r[5] or [],
+            "design": _mail.clean_design(r[6]), "audience": _clean_audience(r[7]), "status": r[8], "error": r[9] or "",
+            "scheduledAt": _iso(r[10]), "startedAt": _iso(r[11]), "finishedAt": _iso(r[12]),
+            "createdBy": r[13] or "", "sentBy": r[14] or "", "updatedAt": _iso(r[15])}
+
+
+def _load_email(cur, email_id: int, user: dict, lock: bool = False) -> dict:
+    cur.execute(f"SELECT {_EMAIL_COLS} FROM email_campaigns c WHERE c.id=%s" + (" FOR UPDATE" if lock else ""),
+                (email_id,))
+    r = cur.fetchone()
+    if r is None or (user["role"] != "system_admin" and r[1] != user["club_id"]):
+        raise HTTPException(status_code=404, detail="找不到這封信")
+    return _email_row(r)
+
+
+def _email_counts(cur, ids: list) -> dict:
+    cur.execute("SELECT campaign_id, status, COUNT(*), COUNT(*) FILTER (WHERE clicks <> '{}'::jsonb)"
+                " FROM email_recipients WHERE campaign_id = ANY(%s) GROUP BY 1, 2", (ids,))
+    out = {i: {"total": 0, "clicked": 0} for i in ids}
+    for i, status, n, clicked in cur.fetchall():
+        out[i][status] = n
+        out[i]["total"] += n
+        out[i]["clicked"] += clicked
+    return out
+
+
+@app.get("/api/emails")
+def list_emails(club_id: Optional[int] = Query(None), user: dict = Depends(require_club_admin_or_above)):
+    cid = _email_club(user, club_id)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT {_EMAIL_COLS} FROM email_campaigns c WHERE c.club_id=%s ORDER BY c.id DESC LIMIT 200",
+                        (cid,))
+            rows = [_email_row(r) for r in cur.fetchall()]
+            counts = _email_counts(cur, [r["id"] for r in rows])
+    return [{**{k: v for k, v in r.items() if k not in ("blocks", "design")}, "counts": counts[r["id"]]}
+            for r in rows]
+
+
+def _meeting_blocks(cur, agenda_id: int, user: dict) -> tuple:
+    """(facts, the 例會資訊 block, the 講者 block) of one agenda."""
+    f = _meeting_fields(cur, agenda_id, user)
+    when = f["date"]
+    try:
+        d = datetime.strptime(f["date"][:10], "%Y-%m-%d")
+        when = f"{d.year}/{d.month}/{d.day}（{'一二三四五六日'[d.weekday()]}）"
+    except ValueError:
+        pass
+    rows = [{"label": label, "value": v} for label, v in (
+        ("主題", f["theme"]), ("日期", when), ("時間", f["time"]), ("地點", f["venue"]), ("交通", f["transit"]),
+        ("費用", f["fee"])) if v]
+    speakers = [{"name": _person(s.get("speaker")), "title": str(s.get("title") or ""),
+                 "note": str(s.get("speakerBio") or "")[:500], "photo": ""}
+                for s in (f["agenda"].get("speeches") or []) if isinstance(s, dict) and _person(s.get("speaker"))]
+    f["when"] = when
+    return (f, {"type": "meeting", "title": "例會資訊", "rows": rows},
+            {"type": "speakers", "title": "本次講者", "items": speakers[:12]})
+
+
+@app.get("/api/emails/meeting-blocks")
+def email_meeting_blocks(agenda_id: int = Query(...), user: dict = Depends(require_club_admin_or_above)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            _, meeting, speakers = _meeting_blocks(cur, agenda_id, user)
+    return {"meeting": meeting, "speakers": speakers}
+
+
+def _email_starter(cur, req: EmailCreateRequest, club_id: int, user: dict) -> dict:
+    """subject / blocks / … of a new email."""
+    if req.copy_of is not None:
+        src = _load_email(cur, req.copy_of, user)
+        if src["clubId"] != club_id:
+            raise HTTPException(status_code=400, detail="只能複製同一個分會的信")
+        return {k: src[k] for k in ("subject", "preheader", "blocks", "design", "audience", "agendaId")}
+    if req.template not in ("blank", "invite", "recap", "newsletter"):
+        raise HTTPException(status_code=400, detail="沒有這種範本")
+    cur.execute("SELECT prefs->>'register_url' FROM club_post_prefs WHERE club_id=%s", (club_id,))
+    register = ((cur.fetchone() or [None])[0] or "").strip()
+    if not re.match(r"^https?://\S+$", register):
+        register = ""
+    join = {"type": "button", "label": "我要報名", "url": register}
+    hello = {"type": "text", "text": f"{_mail.NAME_TAG} 您好："}
+    post, agenda_id = None, req.agenda_id
+    if req.post_id is not None:
+        post = _social_row(_load_social_post(cur, req.post_id, user))
+        if post["clubId"] != club_id:
+            raise HTTPException(status_code=400, detail="這則貼文不屬於這個分會")
+        _require_approved(post)
+        agenda_id = agenda_id or post["agendaId"]
+    facts = meeting = speakers = None
+    if agenda_id is not None:
+        cur.execute("SELECT club_id FROM agendas WHERE id=%s", (agenda_id,))
+        if (cur.fetchone() or [None])[0] != club_id:
+            raise HTTPException(status_code=400, detail="這場例會不屬於這個分會")
+        facts, meeting, speakers = _meeting_blocks(cur, agenda_id, user)
+    theme = facts["theme"] if facts else ""
+    meeting_part = ([meeting] if meeting and meeting["rows"] else []) + \
+                   ([speakers] if speakers and speakers["items"] else [])
+
+    if post:
+        body = (post["variants"].get("facebook") or {}).get("text") or post["body"]
+        images = [{"type": "image", "url": i["url"], "alt": "", "link": ""} for i in _media_list(post["images"])
+                  if i.get("type") != "video" and re.match(r"^https?://", i.get("url") or "")]
+        subject = re.sub(r"^(宣傳|回顧)｜", "", post["title"]) or theme
+        blocks = [*images[:1], hello, {"type": "text", "text": body[:5000]}, *images[1:],
+                  *([meeting] if meeting and post["kind"] == "promo" else []), *([join] if register else [])]
+    elif req.template == "invite":
+        subject = f"邀請你參加：{theme or '（請填寫例會主題）'}" + (f"｜{facts['when']}" if facts and facts["when"] else "")
+        blocks = [{"type": "heading", "text": theme or "（請填寫例會主題）", "level": 1}, hello,
+                  {"type": "text", "text": "（請填寫邀請內容：這場有什麼特別的地方、為什麼值得來）"},
+                  *(meeting_part or [{"type": "meeting", "title": "例會資訊", "rows": [
+                      {"label": x, "value": "（請填寫）"} for x in ("日期", "時間", "地點")]}]), join]
+    elif req.template == "recap":
+        subject = f"例會回顧：{theme or '（請填寫例會主題）'}"
+        blocks = [{"type": "heading", "text": theme or "（請填寫例會主題）", "level": 1}, hello,
+                  {"type": "text", "text": "（請填寫這場例會的精彩片段）"}, {"type": "image", "url": "", "alt": "例會合照", "link": ""},
+                  *([speakers] if speakers and speakers["items"] else []),
+                  {"type": "text", "text": "謝謝每一位參與的夥伴，期待下次再見！"}]
+    elif req.template == "newsletter":
+        subject = "（請填寫電子報標題）"
+        blocks = [{"type": "heading", "text": "（請填寫電子報標題）", "level": 1}, hello,
+                  {"type": "text", "text": "（請填寫開場）"}, {"type": "divider"},
+                  {"type": "heading", "text": "近期消息", "level": 2}, {"type": "text", "text": "（請填寫消息內容）"},
+                  {"type": "divider"}, {"type": "heading", "text": "下一場例會", "level": 2},
+                  *(meeting_part or [{"type": "text", "text": "（請填寫下一場例會的時間地點）"}]),
+                  *([join] if register else [])]
+    else:
+        subject, blocks = "", [hello, {"type": "text", "text": ""}]
+    return {"subject": subject[:200], "preheader": "", "blocks": blocks, "design": {}, "agendaId": agenda_id,
+            "audience": {"members": True}}
+
+
+@app.post("/api/emails", status_code=201)
+def create_email(req: EmailCreateRequest, user: dict = Depends(require_club_admin_or_above)):
+    cid = _email_club(user, req.club_id)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            s = _email_starter(cur, req, cid, user)
+            cur.execute(
+                "INSERT INTO email_campaigns (club_id, agenda_id, subject, preheader, blocks, design, audience, created_by)"
+                " VALUES (%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s) RETURNING id",
+                (cid, s["agendaId"], s["subject"], s["preheader"], json.dumps(_mail_bad(_mail.clean_blocks, s["blocks"])),
+                 json.dumps(_mail_bad(_mail.clean_design, s["design"])), json.dumps(_clean_audience(s["audience"])),
+                 user["username"]))
+            return {"id": cur.fetchone()[0]}
+
+
+@app.post("/api/emails/render")
+def render_email(req: EmailRenderRequest, user: dict = Depends(require_club_admin_or_above)):
+    """The editor's preview: the same HTML the recipients get."""
+    cid = _email_club(user, req.club_id)
+    blocks, design = _mail_bad(_mail.clean_blocks, req.blocks), _mail_bad(_mail.clean_design, req.design)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            brand = _email_brand(_email_settings(cur, cid))
+    body, _ = _mail.render(req.subject, req.preheader, blocks, design, brand, name="王小明")
+    return {"html": body, "problems": _mail.problems(req.subject, blocks)}
+
+
+@app.get("/api/emails/{email_id}")
+def get_email(email_id: int, user: dict = Depends(require_club_admin_or_above)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            out = _load_email(cur, email_id, user)
+            out["counts"] = _email_counts(cur, [email_id])[email_id]
+            cur.execute("SELECT r.email, r.name, r.status, r.error, r.sent_at, r.clicks, s.email IS NOT NULL"
+                        " FROM email_recipients r LEFT JOIN email_suppressions s ON s.club_id=%s AND s.email=r.email"
+                        " WHERE r.campaign_id=%s ORDER BY r.id", (out["clubId"], email_id))
+            people = cur.fetchall()
+    urls = _mail.links(out["blocks"])
+    out["recipients"] = [{"email": p[0], "name": p[1], "status": p[2], "error": p[3] or "", "sentAt": _iso(p[4]),
+                          "clicked": bool(p[5]), "unsubscribed": p[6]} for p in people]
+    out["links"] = [{"url": u, "people": sum(1 for p in people if str(n) in (p[5] or {}))} for n, u in enumerate(urls)]
+    return out
+
+
+@app.put("/api/emails/{email_id}")
+def update_email(email_id: int, req: EmailUpdateRequest, user: dict = Depends(require_club_admin_or_above)):
+    """Only the fields that are sent change. Drafts only."""
+    sent = {k for k in req.model_fields_set if k == "agenda_id" or getattr(req, k) is not None}
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            now = _load_email(cur, email_id, user, lock=True)
+            if now["status"] != "draft":
+                raise HTTPException(status_code=409, detail="這封信已經寄出或排程，不能修改。可以複製一份再改")
+            if "agenda_id" in sent and req.agenda_id is not None:
+                cur.execute("SELECT 1 FROM agendas WHERE id=%s AND club_id=%s", (req.agenda_id, now["clubId"]))
+                if not cur.fetchone():
+                    raise HTTPException(status_code=400, detail="這場例會不屬於這個分會")
+            blocks = _mail_bad(_mail.clean_blocks, req.blocks) if "blocks" in sent else now["blocks"]
+            design = _mail_bad(_mail.clean_design, req.design) if "design" in sent else now["design"]
+            cur.execute(
+                "UPDATE email_campaigns SET subject=%s, preheader=%s, agenda_id=%s, blocks=%s::jsonb, design=%s::jsonb,"
+                " audience=%s::jsonb, updated_at=NOW() WHERE id=%s",
+                (req.subject.strip() if "subject" in sent else now["subject"],
+                 req.preheader.strip() if "preheader" in sent else now["preheader"],
+                 req.agenda_id if "agenda_id" in sent else now["agendaId"], json.dumps(blocks), json.dumps(design),
+                 json.dumps(_clean_audience(req.audience) if "audience" in sent else now["audience"]), email_id))
+    return {"ok": True, "problems": _mail.problems(req.subject if "subject" in sent else now["subject"], blocks)}
+
+
+@app.delete("/api/emails/{email_id}")
+def delete_email(email_id: int, user: dict = Depends(require_club_admin_or_above)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            _load_email(cur, email_id, user, lock=True)
+            cur.execute("SELECT 1 FROM email_recipients WHERE campaign_id=%s LIMIT 1", (email_id,))
+            if cur.fetchone():
+                # Its copies in people's inboxes hold unsubscribe links that need these rows.
+                raise HTTPException(status_code=409, detail="已經寄過或排程過的信不能刪除，信裡的退訂連結還要能用")
+            cur.execute("DELETE FROM email_campaigns WHERE id=%s", (email_id,))
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ sending
+def _email_message(mail: dict, settings: dict, email: str, name: str, token: str, test: bool = False) -> bytes:
+    unsubscribe = f"{_mail_base()}/api/email/u/{token}"
+    track = None if test else (lambda n: f"{_mail_base()}/api/email/c/{token}/{n}")
+    body, text = _mail.render(mail["subject"], mail["preheader"], mail["blocks"], mail["design"],
+                              _email_brand(settings), name, unsubscribe, track, _email_image_size)
+    return _mail.build_mime(settings["senderEmail"], settings["senderName"] or settings["clubName"], email, name,
+                            ("[測試] " if test else "") + _mail.fill_name(mail["subject"], name), body, text,
+                            settings["replyTo"], "" if test else unsubscribe)
+
+
+def _email_preflight(cur, mail: dict) -> dict:
+    """Who would get this email, what stands in the way, and the code that confirms exactly that."""
+    settings = _email_settings(cur, mail["clubId"])
+    people = _email_audience(cur, mail["clubId"], mail["audience"])
+    problems = _mail.problems(mail["subject"], mail["blocks"])
+    if _mail_unavailable():
+        problems.append(_mail_unavailable())
+    if not settings["senderEmail"]:
+        problems.append("這個分會還沒有設定寄件信箱，請聯絡系統管理員")
+    if not people:
+        problems.append("沒有收件人：請選擇對象，並確認他們有填 Email")
+    if len(people) > MAIL_MAX_RECIPIENTS:
+        problems.append(f"一次最多寄給 {MAIL_MAX_RECIPIENTS} 人")
+    size = len(_mail.render(mail["subject"], mail["preheader"], mail["blocks"], mail["design"],
+                            _email_brand(settings))[0].encode())
+    if size > _mail.MAX_HTML_BYTES:
+        problems.append("信件內容太長，Gmail 會截斷，請縮短文字")
+    import hashlib
+    confirm = hashlib.sha256(json.dumps([mail["id"], mail["subject"], mail["preheader"], mail["blocks"], mail["design"],
+                                         settings, sorted(people)], sort_keys=True).encode()).hexdigest()[:16]
+    return {"count": len(people), "recipients": [{"email": e, "name": n} for e, n in people],
+            "sender": settings["senderEmail"], "senderName": settings["senderName"] or settings["clubName"],
+            "minutes": max(1, round(len(people) * MAIL_GAP_SECONDS / 60)), "problems": problems, "confirm": confirm}
+
+
+@app.get("/api/emails/{email_id}/preflight")
+def email_preflight(email_id: int, user: dict = Depends(require_club_admin_or_above)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            return _email_preflight(cur, _load_email(cur, email_id, user))
+
+
+@app.post("/api/emails/{email_id}/test")
+def send_test_email(email_id: int, req: EmailTestRequest, user: dict = Depends(require_club_admin_or_above)):
+    """One copy to the caller, or to a member of the club: not a way to mail strangers."""
+    if _mail_unavailable():
+        raise HTTPException(status_code=503, detail=_mail_unavailable())
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            mail = _load_email(cur, email_id, user)
+            settings = _email_settings(cur, mail["clubId"])
+            to = _normalize_email(req.to)
+            cur.execute("SELECT lower(u.email), COALESCE(NULLIF(u.name_zh,''), u.name_en, '') FROM users u"
+                        " WHERE u.email IS NOT NULL AND CASE WHEN %s::text IS NULL THEN u.username=%s"
+                        "   ELSE lower(u.email)=%s AND (u.username=%s OR EXISTS (SELECT 1 FROM club_memberships m"
+                        "        WHERE m.username=u.username AND m.club_id=%s)) END",
+                        (to, user["username"], to, user["username"], mail["clubId"]))
+            person = cur.fetchone()
+    if not settings["senderEmail"]:
+        raise HTTPException(status_code=400, detail="這個分會還沒有設定寄件信箱，請聯絡系統管理員")
+    if not person:
+        raise HTTPException(status_code=400, detail="測試信只能寄給自己或本分會的會員" if to
+                            else "你的帳號還沒有填 Email，請先到「會員管理」補上")
+    try:
+        _mail_client.send(settings["senderEmail"], _email_message(mail, settings, *person, "test", test=True))
+    except _mail.MailError as e:
+        raise HTTPException(status_code=502, detail=e.message)
+    return {"ok": True, "to": person[0]}
+
+
+def _parse_when(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="排程時間格式不正確，例如 2027-01-15T09:00")
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone(timedelta(hours=8)))
+    now = datetime.now(timezone.utc)
+    if when < now - timedelta(minutes=1):
+        raise HTTPException(status_code=400, detail="排程時間已經過了")
+    if when > now + timedelta(days=180):
+        raise HTTPException(status_code=400, detail="排程最多半年內")
+    return when
+
+
+@app.post("/api/emails/{email_id}/send", status_code=202)
+def send_email(email_id: int, req: EmailSendRequest, user: dict = Depends(require_club_admin_or_above)):
+    import secrets
+    when = _parse_when(req.scheduled_at)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            mail = _load_email(cur, email_id, user, lock=True)
+            if mail["status"] != "draft":
+                raise HTTPException(status_code=409, detail="這封信已經寄出或排程了")
+            check = _email_preflight(cur, mail)
+            if check["problems"]:
+                raise HTTPException(status_code=400, detail="還不能寄出：" + "；".join(check["problems"]))
+            if not hmac.compare_digest(check["confirm"].encode(), req.confirm.encode()):
+                raise HTTPException(status_code=409, detail="信件內容或收件人在確認之後有變動，請重新確認一次")
+            psycopg2.extras.execute_values(
+                cur, "INSERT INTO email_recipients (campaign_id, email, name, token) VALUES %s",
+                [(email_id, p["email"], p["name"][:100], secrets.token_urlsafe(16)) for p in check["recipients"]],
+                page_size=500)
+            cur.execute("UPDATE email_campaigns SET status='scheduled', scheduled_at=COALESCE(%s, NOW()), sent_by=%s,"
+                        " error=NULL, updated_at=NOW() WHERE id=%s", (when, user["username"], email_id))
+    _mail_wake.set()
+    return {"ok": True, "count": check["count"], "scheduledAt": _iso(when)}
+
+
+@app.post("/api/emails/{email_id}/action")
+def email_action(email_id: int, req: EmailActionRequest, user: dict = Depends(require_club_admin_or_above)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            status = _load_email(cur, email_id, user, lock=True)["status"]
+            allowed = {"pause": ("sending",), "resume": ("paused",), "stop": ("scheduled", "sending", "paused"),
+                       "retry_failed": ("sent", "cancelled")}
+            if req.action not in allowed:
+                raise HTTPException(status_code=400, detail="沒有這個動作")
+            if status not in allowed[req.action]:
+                raise HTTPException(status_code=409, detail="這封信目前的狀態不能這樣做，請重新整理")
+            if req.action == "stop":
+                cur.execute("UPDATE email_recipients SET status='cancelled' WHERE campaign_id=%s AND status='queued'",
+                            (email_id,))
+            if req.action == "retry_failed":
+                cur.execute("UPDATE email_recipients SET status='queued', error=NULL WHERE campaign_id=%s"
+                            " AND status='failed'", (email_id,))
+                if not cur.rowcount:
+                    raise HTTPException(status_code=409, detail="沒有寄送失敗的人")
+            new = {"pause": "paused", "stop": "cancelled"}.get(req.action, "sending")
+            cur.execute("UPDATE email_campaigns SET status=%s, error=NULL, updated_at=NOW(),"
+                        " finished_at=CASE WHEN %s='cancelled' THEN NOW() END WHERE id=%s", (new, new, email_id))
+    _mail_wake.set()
+    return {"ok": True, "status": new}
+
+
+def _mail_tick() -> float:
+    """Send the next copy, if one is due. Returns how long to wait before the next."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE email_recipients SET status='unknown', error='伺服器在寄送途中重新啟動，不確定有沒有寄出'"
+                        f" WHERE status='sending' AND claimed_at < NOW() - INTERVAL '{MAIL_STALE}'")
+            cur.execute("UPDATE email_campaigns SET status='sending', started_at=COALESCE(started_at, NOW())"
+                        " WHERE status='scheduled' AND scheduled_at <= NOW()")
+            cur.execute("UPDATE email_recipients SET status='sending', claimed_at=NOW() WHERE id = ("
+                        "  SELECT r.id FROM email_recipients r JOIN email_campaigns c ON c.id = r.campaign_id"
+                        "  WHERE c.status='sending' AND r.status='queued' ORDER BY c.started_at, r.id LIMIT 1"
+                        "  FOR UPDATE OF r SKIP LOCKED) RETURNING id, campaign_id, email, name, token")
+            copy = cur.fetchone()
+            if copy is None:
+                cur.execute("UPDATE email_campaigns c SET status='sent', finished_at=NOW() WHERE c.status='sending'"
+                            " AND NOT EXISTS (SELECT 1 FROM email_recipients r WHERE r.campaign_id=c.id"
+                            "                 AND r.status IN ('queued','sending'))")
+                return 5
+            rid, campaign_id, email, name, token = copy
+            cur.execute(f"SELECT {_EMAIL_COLS} FROM email_campaigns c WHERE c.id=%s", (campaign_id,))
+            mail = _email_row(cur.fetchone())
+            settings = _email_settings(cur, mail["clubId"])
+            # Asked again at the last moment: they may have unsubscribed since.
+            cur.execute("SELECT 1 FROM email_suppressions WHERE club_id=%s AND email=%s", (mail["clubId"], email))
+            if cur.fetchone():
+                cur.execute("UPDATE email_recipients SET status='skipped', error='已取消訂閱' WHERE id=%s", (rid,))
+                return 0
+    status, error, paused, wait = "sent", None, None, MAIL_GAP_SECONDS
+    try:
+        if not settings["senderEmail"]:
+            raise _mail.MailError("config", "這個分會的寄件信箱被移除了")
+        _mail_client.send(settings["senderEmail"], _email_message(mail, settings, email, name, token))
+    except _mail.MailError as e:
+        error = e.message
+        status = {"failed": "failed", "unknown": "unknown"}.get(e.kind, "queued")
+        paused = error if e.kind == "config" else None
+        wait = e.retry_after if e.kind == "retry" else wait
+    except Exception as e:
+        # Building the message failed: nothing went out.
+        print(f"[mail] email {campaign_id}: {type(e).__name__}: {e}")
+        status, error = "failed", "這封信無法產生"
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE email_recipients SET status=CASE WHEN %s='queued' AND (SELECT status FROM email_campaigns"
+                        "   WHERE id=%s)='cancelled' THEN 'cancelled' ELSE %s END, error=%s,"
+                        " sent_at=CASE WHEN %s='sent' THEN NOW() END WHERE id=%s",
+                        (status, campaign_id, status, error, status, rid))
+            cur.execute("UPDATE email_campaigns SET error=%s,"
+                        " status=CASE WHEN %s AND status='sending' THEN 'paused' ELSE status END WHERE id=%s",
+                        (error if status == "queued" else None, paused is not None, campaign_id))
+    return wait
+
+
+def _mail_worker():
+    while not _mail_stop.is_set():
+        _mail_wake.clear()
+        try:
+            wait = _mail_tick()
+        except Exception as e:
+            print(f"[mail] {type(e).__name__}: {e}")
+            wait = 15
+        # Idle: a new send wakes it. Between copies: the gap is the rate limit.
+        (_mail_wake if wait == 5 else _mail_stop).wait(wait)
+
+
+def _mail_start():
+    if not _mail_unavailable():
+        __import__("threading").Thread(target=_mail_worker, name="mail", daemon=True).start()
+
+
+# ------------------------------------------------------------------ links in the emails (no login)
+def _email_page(title: str, body: str, status: int = 200) -> Response:
+    return Response(status_code=status, media_type="text/html; charset=utf-8", headers={
+        "Cache-Control": "no-store", "X-Robots-Tag": "noindex", "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+    }, content=f"""<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><title>{title}</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><style>
+body{{margin:0;background:#efedeb;color:#2d3138;font:16px/1.75 "PingFang TC","Microsoft JhengHei",sans-serif}}
+main{{max-width:440px;margin:12vh auto 0;background:#fff;padding:36px 32px;border-top:6px solid #772432}}
+h1{{font-size:22px;margin:0 0 12px}}p{{margin:0 0 20px}}
+button{{font:inherit;font-weight:bold;padding:10px 22px;border:0;border-radius:6px;background:#772432;color:#fff;cursor:pointer}}
+button.quiet{{background:none;color:#772432;text-decoration:underline;padding:0;font-weight:normal}}
+button:focus-visible{{outline:3px solid #004165;outline-offset:2px}}</style></head>
+<body><main><h1>{title}</h1>{body}</main></body></html>""")
+
+
+def _email_copy(cur, token: str):
+    cur.execute("SELECT r.id, r.email, c.club_id, COALESCE(NULLIF(cl.name_zh,''), cl.name), c.blocks"
+                " FROM email_recipients r JOIN email_campaigns c ON c.id = r.campaign_id"
+                " JOIN clubs cl ON cl.id = c.club_id WHERE r.token=%s", (token,))
+    return cur.fetchone()
+
+
+_EMAIL_GONE = ("連結無效", "<p>這個連結不正確或已經失效。請直接回信告訴我們。</p>", 404)
+
+
+@app.get("/api/email/u/{token}")
+def unsubscribe_page(token: str):
+    """Asks first: mail scanners open every link, and must not unsubscribe anyone."""
+    import html
+    if token == "test":
+        return _email_page("這是測試信", "<p>正式寄出的信，收件人會在這裡取消訂閱。</p>")
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            row = _email_copy(cur, token)
+    if not row:
+        return _email_page(*_EMAIL_GONE)
+    return _email_page("取消訂閱", f"<p>{html.escape(row[1])} 將不再收到「{html.escape(row[3])}」的 Email。</p>"
+                                   '<form method="post"><button>確定取消訂閱</button></form>')
+
+
+@app.post("/api/email/u/{token}")
+async def unsubscribe(token: str, request: Request):
+    """The button on that page, and the mail app's own unsubscribe button (RFC 8058)."""
+    undo = (await request.form()).get("undo") == "1"
+    return await run_in_threadpool(_unsubscribe, token, undo)
+
+
+def _unsubscribe(token: str, undo: bool) -> Response:
+    import html
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            row = _email_copy(cur, token)
+            if not row:
+                return _email_page(*_EMAIL_GONE)
+            if undo:
+                cur.execute("DELETE FROM email_suppressions WHERE club_id=%s AND email=%s", (row[2], row[1]))
+            else:
+                cur.execute("INSERT INTO email_suppressions (club_id, email) VALUES (%s,%s) ON CONFLICT DO NOTHING",
+                            (row[2], row[1]))
+    club = html.escape(row[3])
+    if undo:
+        return _email_page("已恢復訂閱", f"<p>你會繼續收到「{club}」的 Email。</p>")
+    return _email_page("已取消訂閱", f"<p>你不會再收到「{club}」的 Email。</p><form method=\"post\">"
+                                     '<button class="quiet" name="undo" value="1">按錯了，恢復訂閱</button></form>')
+
+
+@app.get("/api/email/c/{token}/{n}")
+def email_click(token: str, n: int):
+    """A link in an email: count it, then go where that email's link n goes — nowhere else."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            row = _email_copy(cur, token)
+            urls = _mail.links(row[4] or []) if row else []
+            if not 0 <= n < len(urls):
+                return _email_page(*_EMAIL_GONE)
+            cur.execute("UPDATE email_recipients SET clicks = jsonb_set(clicks, ARRAY[%s],"
+                        " to_jsonb(COALESCE((clicks->>%s)::int, 0) + 1)) WHERE id=%s", (str(n), str(n), row[0]))
+    return Response(status_code=302, headers={"Location": urls[n], "Cache-Control": "no-store",
+                                              "Referrer-Policy": "no-referrer"})
+
+
+# ==================================================================
 # MCP — OAUTH 2.1 RESOURCE SERVER
 # ==================================================================
 # This app can be driven by an MCP client (Claude and friends), which means it
@@ -6538,14 +7351,20 @@ MCP_SCOPES = {
     "posts:read":    "讀取分會、例會議程與貼文，並匯出議程 PDF／JPG",
     "posts:write":   "建立與修改貼文草稿、加入或移除貼文圖片",
     "agendas:write": "建立與修改議程、安排角色（含從角色試算表帶入）",
-    "clubs:write":   "修改分會設定與圖片（名稱、版型、地點、QR code、Word 範本；分會管理員只能改自己的分會），以及配對電子名牌",
+    "clubs:write":   "修改分會設定與圖片（名稱、版型、地點、QR code、Word 範本；分會管理員只能改自己的分會），以及管理電子名牌與活動抽人",
     "ai:generate":   "用你的 AI 帳號產生文案與圖片（會消耗你的 API 額度）",
+    "email:write":   "查看與編輯 Email 行銷的信件、來賓名單與寄送結果（含 Email 地址），不含寄出",
+    "members:write": "查看會員的帳號與 Email，並建立、核准、修改或移除會員",
+    "email:send":    "用分會信箱寄出 Email 給會員與來賓（寄出後無法收回）",
     "publish":       "代表分會公開發文到 Facebook／Instagram／Threads，以及核可受控貼文（核可後才能發布）",
 }
-# What a client gets when it asks for nothing in particular. `publish` is
-# absent: it is only ever granted by someone ticking it.
+# Start unticked on the consent screen: what these do reaches other people or
+# their accounts. A new tool that does goes under a scope of its own, never an
+# old one — clients already authorised would gain it without anyone agreeing.
+MCP_SENSITIVE_SCOPES = ("members:write", "email:send", "publish")
+# What a client gets when it asks for nothing in particular: none of those.
 MCP_DEFAULT_SCOPES = ("posts:read", "posts:write", "agendas:write", "clubs:write",
-                      "ai:generate")
+                      "ai:generate", "email:write")
 
 def _public_origin(request: Request) -> str:
     """
@@ -7044,7 +7863,7 @@ def authorize_info(request: Request,
         "username":   user["username"],
         "role":       user["role"],
         "scopes":     [{"key": k, "label": MCP_SCOPES[k],
-                        "sensitive": k == "publish"} for k in wanted],
+                        "sensitive": k in MCP_SENSITIVE_SCOPES} for k in wanted],
     }
 
 
@@ -7298,7 +8117,7 @@ def list_my_grants(user: dict = Depends(get_current_user)):
         "clientHost": _client_host(r[1]),
         "clientName": r[2] or "",
         "scopes": [{"key": s, "label": MCP_SCOPES.get(s, s),
-                    "sensitive": s == "publish"} for s in (r[3] or "").split()],
+                    "sensitive": s in MCP_SENSITIVE_SCOPES} for s in (r[3] or "").split()],
         "createdAt": iso(r[4]),
         "lastUsedAt": iso(r[5]),
         "expiresAt": iso(r[6]),
@@ -8856,14 +9675,17 @@ def _tool_list_members(caller, args):
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT u.name_en, u.name_zh, u.level,"
-                        " CASE WHEN u.role = 'system_admin' THEN u.role ELSE m.role END"
+                        " CASE WHEN u.role = 'system_admin' THEN u.role ELSE m.role END, u.username"
                         " FROM club_memberships m JOIN users u ON u.username = m.username"
                         " WHERE m.club_id=%s AND u.status <> 'pending'"
                         " ORDER BY u.name_en", (cid,))
             rows = cur.fetchall()
     items = [{"nameEn": r[0] or "", "nameZh": r[1] or "", "level": r[2] or "",
-              "role": r[3]} for r in rows]
+              "role": r[3],
+              # What pair_machine and the activity tools take. Officers only.
+              **({"username": r[4]} if caller["role"] != "club_member" else {})} for r in rows]
     lines = [f"{i['nameEn']} {i['nameZh']}" + (f", {i['level']}" if i["level"] else "")
+             + (f"｜{i['username']}" if "username" in i else "")
              for i in items] or ["（沒有會員）"]
     return _tool_text("\n".join(lines), {"clubId": cid, "members": items})
 
@@ -9624,6 +10446,434 @@ def _tool_update_machine(caller, args):
     fields = {k: v for k, v in args.items() if k in MachineUpdateRequest.model_fields}
     out = update_machine(int(args["machine_id"]), MachineUpdateRequest(**fields), caller)
     return _tool_text(f"已更新機台 #{args['machine_id']}（狀態：{out['status']}）", out)
+
+
+# ------------------------------------------------------------------ my badge, activities, Pathways
+# Handlers call the web endpoints' own functions. Their role checks are FastAPI
+# dependencies, which a direct call skips — hence _officer_only first.
+
+def _req(model, **fields):
+    """A request body built from a tool call; a bad value is the model's to fix, not a crash."""
+    try:
+        return model(**fields)
+    except ValueError as e:
+        first = e.errors()[0] if hasattr(e, "errors") else {}
+        where = ".".join(str(x) for x in first.get("loc", ()))
+        raise HTTPException(status_code=400, detail=f"參數不正確：{where} {first.get('msg', e)}".strip())
+
+
+def _needs_confirm(message: str, **extra) -> dict:
+    """First step of something that cannot be undone. In the structured result
+    too: some clients show the model only that."""
+    return _tool_text(message, {"needsConfirmation": True, "message": message, **extra})
+
+
+def _tool_get_my_badge(caller, args):
+    badge = get_my_badge(caller)["badge"]
+    if not badge:
+        return _tool_text("你目前沒有綁定名牌", {"badge": None})
+    return _tool_text(json.dumps(badge, ensure_ascii=False, indent=1), {"badge": badge})
+
+
+def _tool_update_my_badge(caller, args):
+    badge = get_my_badge(caller)["badge"]
+    if not badge:
+        raise HTTPException(status_code=404, detail="你目前沒有綁定名牌，請聯絡分會幹部")
+    fields = args.get("fields") or {}
+    unknown = set(fields) - set(BadgeProfile.model_fields)
+    if unknown or not fields:
+        raise HTTPException(status_code=400, detail="fields 可用的欄位：" + "、".join(BadgeProfile.model_fields))
+    profile = {**badge["profile"], **fields}
+    out = update_my_badge(_req(BadgeProfileRequest, revision=badge["revision"], profile=profile), caller)
+    return _tool_text(f"已更新名牌內容（第 {out['revision']} 版，傳送狀態：{out['status']}）", out)
+
+
+def _tool_resend_badge(caller, args):
+    _officer_only(caller)
+    out = resend_badge_profile(str(int(args["machine_id"])), caller)
+    return _tool_text(f"已重新傳送名牌內容（狀態：{out['status']}）", out)
+
+
+def _tool_list_activities(caller, args):
+    _officer_only(caller)
+    rows = list_activities(args.get("club_id"), caller)
+    return _tool_text("\n".join(f"{a['activityId']} {a['name']}｜{a['status']}｜{a['clubName'] or '跨分會'}"
+                                f"｜報到 {a['checkedIn']}/{a['participants']}" for a in rows) or "還沒有活動",
+                      {"activities": rows})
+
+
+def _tool_get_activity(caller, args):
+    _officer_only(caller)
+    act = get_activity(args["activity_id"], caller)
+    return _tool_text(json.dumps(act, ensure_ascii=False, indent=1), act)
+
+
+def _tool_save_activity(caller, args):
+    _officer_only(caller)
+    aid, name, status = args.get("activity_id"), args.get("name"), args.get("status")
+    if not aid:
+        if not name:
+            raise HTTPException(status_code=400, detail="新增活動要給 name")
+        create = _req(ActivityCreateRequest, name=name, club_id=args.get("club_id"))
+        change = _req(ActivityUpdateRequest, status=status) if status else None
+        aid = create_activity(create, caller)["activityId"]
+        if change:
+            update_activity(aid, change, caller)
+        return _tool_text(f"已建立活動 {aid}「{name}」", {"activityId": aid})
+    update_activity(aid, _req(ActivityUpdateRequest, name=name, status=status), caller)
+    return _tool_text(f"已更新活動 {aid}", {"activityId": aid})
+
+
+def _tool_delete_activity(caller, args):
+    _officer_only(caller)
+    act = get_activity(args["activity_id"], caller)
+    if args.get("confirm_name") != act["name"]:
+        return _needs_confirm(
+            f"還沒有刪除。即將刪除活動「{act['name']}」：{len(act['participants'])} 位參加者、分組和抽選紀錄都會刪除，無法復原。"
+            f"請先取得使用者明確同意，再帶 confirm_name: \"{act['name']}\" 呼叫一次。", activityId=act["activityId"])
+    delete_activity(args["activity_id"], caller)
+    return _tool_text(f"已刪除活動「{act['name']}」", {"activityId": act["activityId"]})
+
+
+def _tool_save_activity_group(caller, args):
+    _officer_only(caller)
+    aid, gid = args["activity_id"], args.get("group_id")
+    if args.get("delete"):
+        if not gid:
+            raise HTTPException(status_code=400, detail="刪除組別要給 group_id")
+        delete_group(aid, gid, caller)
+        return _tool_text("已刪除組別（子組別一併刪除，組員留在活動裡）", {"groupId": gid})
+    req = _req(GroupRequest, name=args.get("name") or "", parentId=args.get("parent_id"))
+    if gid:
+        rename_group(aid, gid, req, caller)
+    else:
+        gid = create_group(aid, req, caller)["groupId"]
+    return _tool_text(f"已儲存組別 {gid}「{req.name}」", {"groupId": gid})
+
+
+def _tool_update_activity_people(caller, args):
+    _officer_only(caller)
+    aid, done = args["activity_id"], []
+    names = args.get("usernames") or []
+    act = get_activity(aid, caller)
+    here = {p["username"]: p["participantId"] for p in act["participants"]}
+    if args.get("add"):
+        new = [n for n in names if n not in here]
+        if new:
+            out = add_participants(aid, _req(ParticipantsAddRequest, usernames=new), caller)
+            done.append(f"加入 {out['added']} 人")
+            here = {p["username"]: p["participantId"] for p in get_activity(aid, caller)["participants"]}
+    missing = [n for n in names if n not in here]
+    if missing or not names:
+        raise HTTPException(status_code=400, detail="這些人不在活動裡（要加入請帶 add: true）：" + "、".join(missing)
+                            if missing else "請給 usernames")
+    ids = [here[n] for n in names]
+    if args.get("remove"):
+        for pid in ids:
+            remove_participant(aid, pid, caller)
+        return _tool_text(f"已移出 {len(ids)} 人", {"activityId": aid, "removed": len(ids)})
+    change = {}
+    if args.get("checked_in") is not None:
+        change["checkedIn"] = args["checked_in"]
+        done.append("標記報到" if args["checked_in"] else "取消報到")
+    if args.get("group_id") is not None:
+        change["groupId"] = args["group_id"] or None
+        done.append("調整組別")
+    if change:
+        update_participants(aid, _req(ParticipantsUpdateRequest, participantIds=ids, **change), caller)
+    return _tool_text(f"{len(ids)} 人：" + ("、".join(done) or "沒有變動"), {"activityId": aid, "people": len(ids)})
+
+
+def _tool_draw_activity(caller, args):
+    _officer_only(caller)
+    seconds = int(args.get("seconds") or 10)
+    request_id = args.get("request_id") or uuid.uuid4().hex
+    out = badge_command(_req(BadgeCommandRequest, requestId=request_id, activityId=args["activity_id"],
+                             groupId=args.get("group_id"), commandType="HIGHLIGHT_BADGE",
+                             parameters={"durationMs": seconds * 1000, "intervalMs": 250}), caller)
+    who = next((p for p in get_activity(args["activity_id"], caller)["participants"]
+                if p["participantId"] == out["participantId"]), {})
+    name = " ".join(x for x in (who.get("nameZh"), who.get("nameEn")) if x) or who.get("username", "")
+    return _tool_text(f"抽到 {name}，已通知名牌亮燈 {seconds} 秒（狀態：{out['status']}）",
+                      {**out, "name": name, "requestId": request_id})
+
+
+def _tool_get_pathways(caller, args):
+    cat = get_pathways(caller)
+    q = (args.get("search") or "").strip().lower()
+    if q:
+        cat = {**cat, "projects": [p for p in cat["projects"] if q in f"{p['en']} {p['zh']}".lower()],
+               "paths": [p for p in cat["paths"] if q in f"{p['code']} {p['en']} {p['zh']}".lower()]}
+    return _tool_text(json.dumps(cat, ensure_ascii=False), cat)
+
+
+def _tool_update_pathways(caller, args):
+    """Merge into the catalog: the web page's PUT replaces all of it, which is too much to ask of a model."""
+    if caller["role"] != "system_admin":
+        raise HTTPException(status_code=403, detail="需要系統管理員權限")
+    cat, notes = get_pathways(caller), []
+    for p in args.get("projects") or []:
+        now = next((x for x in cat["projects"] if x["en"].lower() == str(p.get("en") or "").strip().lower()), None)
+        fields = {k: v for k, v in p.items() if k in PathwayProjectItem.model_fields and k not in ("id", "en") and v is not None}
+        if now is None:
+            if not args.get("create"):
+                raise HTTPException(status_code=400, detail=f"沒有專案「{p.get('en')}」。要新增請帶 create: true")
+            cat["projects"].append({"id": None, "en": p.get("en"), **fields})
+            notes.append(f"新增專案 {p.get('en')}")
+        else:
+            now.update(fields)
+            notes.append(f"更新專案 {now['en']}")
+    for p in args.get("paths") or []:
+        now = next((x for x in cat["paths"] if x["code"] == str(p.get("code") or "").strip().upper()), None)
+        fields = {k: v for k, v in p.items() if k in PathwayItem.model_fields and k not in ("code", "required") and v is not None}
+        if now is None:
+            if not args.get("create"):
+                raise HTTPException(status_code=400, detail=f"沒有路徑「{p.get('code')}」。要新增請帶 create: true")
+            now = {"code": p.get("code"), "required": {}}
+            cat["paths"].append(now)
+        now.update(fields)
+        now["required"] = {**now["required"], **(p.get("required") or {})}      # by level
+        notes.append(f"更新路徑 {now['code']}")
+    for key, label in (("electives", "選修清單"), ("education", "教育系列"), ("roles", "會議角色")):
+        if args.get(key):
+            cat[key] = {**cat[key], **args[key]}
+            notes.append(f"更新{label}第 {'、'.join(args[key])} 級")
+    if not notes:
+        raise HTTPException(status_code=400, detail="沒有要修改的內容")
+    put_pathways(_req(PathwayCatalogRequest, **cat), caller)
+    return _tool_text("\n".join(notes), {"changes": notes})
+
+
+# ------------------------------------------------------------------ member accounts
+# Passwords stay out: resetting one is for the web page. New accounts get a
+# random temporary password that must be changed at the first sign-in.
+def _account(caller, username: str, club_id: Optional[int] = None) -> dict:
+    for u in list_users(club_id, caller):
+        if u["username"] == username:
+            return u
+    raise HTTPException(status_code=404, detail="找不到這個帳號，或不在你管理的分會（用 list_accounts 查）")
+
+
+def _full_name(u: dict) -> str:
+    return " ".join(x for x in (u.get("nameZh"), u.get("nameEn")) if x) or u["username"]
+
+
+def _tool_list_accounts(caller, args):
+    _officer_only(caller)
+    rows = list_users(args.get("club_id"), caller)
+    if args.get("pending"):
+        rows = [u for u in rows if u["status"] == "pending"]
+    if args.get("missing_email"):
+        rows = [u for u in rows if not u["email"]]
+    keep = ("username", "nameEn", "nameZh", "role", "level", "status", "email", "microsoftLinked", "memberships")
+    rows = [{k: u[k] for k in keep} for u in rows]
+    return _tool_text("\n".join(
+        f"{u['username']}｜{_full_name(u)}｜{u['level']}｜{_ROLE_NAMES.get(u['role'], u['role'])}"
+        f"｜{u['email'] or '沒有 Email'}{'｜待審核' if u['status'] == 'pending' else ''}" for u in rows) or "（沒有帳號）",
+        {"accounts": rows})
+
+
+def _tool_create_members(caller, args):
+    import secrets
+    _officer_only(caller)
+    password = secrets.token_urlsafe(9)
+    out = create_users_bulk(_req(BulkMemberRequest, club_id=args.get("club_id"), default_password=password,
+                                 members=[{"name_zh": m.get("name_zh") or "", "name_en": m.get("name_en") or "",
+                                           "level": m.get("level") or "TM"} for m in args.get("members") or []]), caller)
+    made = [r for r in out["results"] if r["ok"]]
+    lines = [f"{r['nameZh']}：{'帳號 ' + r['username'] if r['ok'] else '失敗，' + r['error']}" for r in out["results"]]
+    if made:
+        lines.append(f"臨時密碼：{password}（首次登入必須更改，請只交給本人）")
+    return _tool_text("\n".join(lines) or "沒有要建立的會員",
+                      {"results": out["results"], **({"temporaryPassword": password} if made else {})}, is_error=not made)
+
+
+def _tool_update_member(caller, args):
+    _officer_only(caller)
+    now = _account(caller, args["username"], args.get("club_id"))
+    fields = {k: args[k] for k in ("name_en", "name_zh", "level", "email", "role") if args.get(k) is not None}
+    if not fields:
+        raise HTTPException(status_code=400, detail="沒有要修改的欄位")
+    if caller["role"] == "club_admin":       # this path of the endpoint writes all three
+        fields = {"name_en": now["nameEn"], "name_zh": now["nameZh"], "level": now["level"], **fields}
+    elif "role" in fields and len(now["memberships"]) > 1:
+        raise HTTPException(status_code=400, detail="這位屬於多個分會，請用 set_member_clubs 指定各分會的角色")
+    update_user(args["username"], _req(UserUpdateRequest, **fields), caller)
+    return _tool_text(f"已更新 {_full_name(now)}（{args['username']}）", {"username": args["username"]})
+
+
+def _tool_approve_member(caller, args):
+    _officer_only(caller)
+    who = _account(caller, args["username"])
+    fields = {k: args[k] for k in ("role", "club_id") if args.get(k) is not None}
+    if fields and caller["role"] != "system_admin":
+        raise HTTPException(status_code=403, detail="只有系統管理員可以在核准時指定角色或分會")
+    approve_user(args["username"], _req(ApproveRequest, **fields), caller)
+    return _tool_text(f"已核准 {_full_name(who)}（{args['username']}）", {"username": args["username"]})
+
+
+def _tool_remove_member(caller, args):
+    """Turns down a pending registration, or takes a member out."""
+    _officer_only(caller)
+    username = args["username"]
+    who = _account(caller, username)
+    pending = who["status"] == "pending"
+    if args.get("confirm_username") != username:
+        what = ("拒絕並刪除這筆註冊申請" if pending else
+                "永久刪除這個帳號（所有分會）" if caller["role"] == "system_admin" else
+                "把這位移出你的分會；如果這是他唯一的分會，帳號會一併刪除")
+        return _needs_confirm(f"還沒有執行。{_full_name(who)}（{username}）：即將{what}，無法復原。"
+                              f"請先取得使用者明確同意，再帶 confirm_username: \"{username}\" 呼叫一次。", username=username)
+    out = reject_user(username, caller) if pending else delete_user(username, caller)
+    return _tool_text(f"已{'拒絕' if pending else '移除'} {_full_name(who)}（{username}）", {**out, "username": username})
+
+
+def _tool_add_club_member(caller, args):
+    _officer_only(caller)
+    cid = _email_club(caller, args.get("club_id"))
+    out = add_club_member(cid, _req(AddMemberRequest, who=args["who"], role=args.get("role") or "club_member"), caller)
+    return _tool_text(f"已把 {_full_name(out)} 加進分會", out)
+
+
+def _tool_set_member_clubs(caller, args):
+    if caller["role"] != "system_admin":
+        raise HTTPException(status_code=403, detail="需要系統管理員權限")
+    wanted = args.get("memberships") or []
+    if not wanted:
+        raise HTTPException(status_code=400, detail="至少要留一個分會；要移除帳號請用 remove_member")
+    set_memberships(args["username"], _req(MembershipsRequest, memberships=wanted), caller)
+    return _tool_text(f"已設定 {args['username']} 的所屬分會", {"username": args["username"], "memberships": wanted})
+
+
+# ------------------------------------------------------------------ email
+def _email_summary(m: dict) -> str:
+    c = m["counts"]
+    return (f"#{m['id']} {m['subject'] or '（沒有主旨）'}｜{m['status']}"
+            + (f"｜寄出 {c.get('sent', 0)}/{c['total']}，點擊 {c['clicked']}，失敗 {c.get('failed', 0)}，"
+               f"不確定 {c.get('unknown', 0)}" if c["total"] else "")
+            + (f"｜排程 {m['scheduledAt']}" if m["status"] == "scheduled" else "") + (f"｜{m['error']}" if m["error"] else ""))
+
+
+def _tool_list_emails(caller, args):
+    _officer_only(caller)
+    rows = list_emails(args.get("club_id"), caller)[:min(int(args.get("limit") or 20), 100)]
+    return _tool_text("\n".join(_email_summary(m) for m in rows) or "還沒有信件", {"emails": rows})
+
+
+def _tool_get_email(caller, args):
+    _officer_only(caller)
+    m = get_email(int(args["email_id"]), caller)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            brand = _email_brand(_email_settings(cur, m["clubId"]))
+    _, text = _mail.render(m["subject"], m["preheader"], m["blocks"], m["design"], brand)
+    m["problems"] = _mail.problems(m["subject"], m["blocks"])
+    return _tool_text(f"{_email_summary(m)}\n\n{text}"
+                      + ("\n\n寄出前要處理：" + "；".join(m["problems"]) if m["problems"] and m["status"] == "draft" else ""), m)
+
+
+_EMAIL_FIELDS = ("subject", "preheader", "agenda_id", "blocks", "design", "audience")
+
+
+def _tool_create_email(caller, args):
+    _officer_only(caller)
+    fields = {k: args[k] for k in _EMAIL_FIELDS if args.get(k) is not None}
+    if "blocks" in fields:
+        _mail_bad(_mail.clean_blocks, fields["blocks"])       # before a row is made
+    if "design" in fields:
+        _mail_bad(_mail.clean_design, fields["design"])
+    change = _req(EmailUpdateRequest, **fields)
+    new = create_email(_req(EmailCreateRequest, **{k: args[k] for k in EmailCreateRequest.model_fields
+                                                   if args.get(k) is not None}), caller)["id"]
+    if fields:
+        update_email(new, change, caller)
+    return _tool_get_email(caller, {"email_id": new})
+
+
+def _tool_update_email(caller, args):
+    _officer_only(caller)
+    fields = {k: args[k] for k in _EMAIL_FIELDS if args.get(k) is not None}
+    if not fields:
+        raise HTTPException(status_code=400, detail="沒有要修改的欄位")
+    update_email(int(args["email_id"]), _req(EmailUpdateRequest, **fields), caller)
+    return _tool_get_email(caller, args)
+
+
+def _tool_delete_email(caller, args):
+    _officer_only(caller)
+    delete_email(int(args["email_id"]), caller)
+    return _tool_text(f"已刪除信件 #{args['email_id']}", {"emailId": int(args["email_id"])})
+
+
+def _tool_send_test_email(caller, args):
+    _officer_only(caller)
+    out = send_test_email(int(args["email_id"]), _req(EmailTestRequest, to=args.get("to")), caller)
+    return _tool_text(f"測試信已寄到 {out['to']}", out)
+
+
+def _tool_send_email(caller, args):
+    """Two steps: the first says who would get what; its code has to come back to send."""
+    _officer_only(caller)
+    eid = int(args["email_id"])
+    when = _parse_when(args.get("scheduled_at"))
+    if not args.get("confirm"):
+        mail, check = get_email(eid, caller), email_preflight(eid, caller)
+        if mail["status"] != "draft":
+            raise HTTPException(status_code=409, detail="這封信已經寄出或排程了")
+        if check["problems"]:
+            return _tool_text("還不能寄出：" + "；".join(check["problems"]), {"problems": check["problems"]}, is_error=True)
+        names = "、".join(p["name"] or p["email"] for p in check["recipients"][:15])
+        return _needs_confirm(
+            f"還沒有寄出。主旨「{mail['subject']}」，寄件人 {check['senderName']} <{check['sender']}>，"
+            f"{'排程 ' + _iso(when) if when else '立即寄出'}，共 {check['count']} 位收件人：{names}"
+            f"{' 等' if check['count'] > 15 else ''}。寄出後無法收回。"
+            f"請把主旨、全文、人數給使用者看過並取得明確同意，再帶 confirm: \"{check['confirm']}\" 呼叫一次。",
+            emailId=eid, count=check["count"], confirm=check["confirm"])
+    out = send_email(eid, _req(EmailSendRequest, confirm=args["confirm"], scheduled_at=args.get("scheduled_at")), caller)
+    return _tool_text(f"信件 #{eid} 已{'排程在 ' + out['scheduledAt'] if when else '開始'}寄送，共 {out['count']} 人。用 get_email 看進度。", out)
+
+
+def _tool_control_email(caller, args):
+    _officer_only(caller)
+    out = email_action(int(args["email_id"]), _req(EmailActionRequest, action=args["action"]), caller)
+    return _tool_text(f"信件 #{args['email_id']} 目前狀態：{out['status']}", out)
+
+
+def _tool_list_email_contacts(caller, args):
+    _officer_only(caller)
+    out = list_email_contacts(args.get("club_id"), caller)
+    tag = args.get("tag")
+    if tag:
+        out["contacts"] = [c for c in out["contacts"] if tag in c["tags"]]
+    m = out["members"]
+    return _tool_text("\n".join(
+        [f"會員 {m['total']} 人，{m['withEmail']} 人有 Email，{m['unsubscribed']} 人已退訂。來賓名單 {len(out['contacts'])} 人："]
+        + [f"#{c['id']} {c['name'] or '（沒有名字）'} <{c['email']}>{'｜' + '、'.join(c['tags']) if c['tags'] else ''}"
+           f"{'｜已退訂' if c['unsubscribed'] else ''}" for c in out["contacts"]]), out)
+
+
+def _tool_save_email_contacts(caller, args):
+    _officer_only(caller)
+    out = save_email_contacts(_req(ContactsRequest, club_id=args.get("club_id"), contacts=args.get("contacts") or [],
+                                   source=args.get("source") or "", consent=args.get("consent") is True), caller)
+    return _tool_text(f"新增 {out['added']} 人、更新 {out['updated']} 人"
+                      + (f"；格式不正確：{'、'.join(out['invalid'])}" if out["invalid"] else "")
+                      + (f"；其中 {out['unsubscribed']} 人先前已退訂，不會收到信" if out["unsubscribed"] else ""), out)
+
+
+def _tool_delete_email_contact(caller, args):
+    _officer_only(caller)
+    delete_email_contact(int(args["contact_id"]), caller)
+    return _tool_text("已從來賓名單刪除", {"contactId": int(args["contact_id"])})
+
+
+def _tool_email_settings(caller, args):
+    _officer_only(caller)
+    fields = {k: args[k] for k in EmailSettingsRequest.model_fields if args.get(k) is not None}
+    if fields:
+        update_email_settings(_req(EmailSettingsRequest, **fields), args.get("club_id"), caller)
+    out = get_email_settings(args.get("club_id"), caller)
+    return _tool_text(json.dumps(out, ensure_ascii=False, indent=1), out)
 
 
 # ------------------------------------------------------------------ agenda theme image
@@ -10653,6 +11903,146 @@ MCP_TOOLS = [
 ]
 
 
+# ---- my badge, activities, Pathways, member accounts, email ----
+def _tool_def(name, scope, title, description, props, required=(), read=False, destructive=False, outside=False):
+    return {"name": name, "scope": scope, "title": title, "description": description,
+            "inputSchema": {"type": "object", "properties": props, "additionalProperties": False,
+                            **({"required": list(required)} if required else {})},
+            "annotations": {"readOnlyHint": read, "destructiveHint": destructive, "idempotentHint": read,
+                            "openWorldHint": outside},
+            "handler": globals()[f"_tool_{name}"]}
+
+
+_P_STR, _P_INT, _P_BOOL = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
+_P_CLUB = {"type": "integer", "description": "系統管理員指定分會用；分會管理員固定是目前的分會"}
+_P_ACT = {"type": "string", "description": "活動 id（ACT-…，見 list_activities）"}
+_P_EMAIL = {"type": "integer", "description": "信件 id（見 list_emails）"}
+_P_LEVELS = {"type": "object", "description": "等級 \"1\"～\"5\" → 專案英文名稱陣列；有給的等級整個取代，沒給的不變"}
+_EMAIL_PROPS = {
+    "subject": {"type": "string", "maxLength": 200},
+    "preheader": {"type": "string", "maxLength": 200, "description": "收件匣裡主旨後面的預覽文字"},
+    "agenda_id": {"type": "integer", "description": "綁定的例會"},
+    "design": {"type": "object", "description": "{color: \"#RRGGBB\" 主色, logo: 是否顯示分會 Logo, style: classic 經典簡約 / spotlight 活動聚焦 / journal 暖調刊物 / gala 藏青典禮}"},
+    "audience": {"type": "object", "description": "寄給誰：{members: 本分會會員, contacts: 來賓名單, tags: [只寄有這些標籤之一的來賓]}"},
+    "blocks": {"type": "array", "items": {"type": "object"}, "description":
+        "信件內容，由上到下；會整份取代。種類："
+        "{type:heading, text, level:1|2}；{type:text, text}（空行分段，支援 **粗體**、[文字](https://…)、每行以 - 開頭的清單）；"
+        "{type:image, url, alt, link}；{type:button, label, url}；{type:meeting, title, rows:[{label,value}]}；"
+        "{type:speakers, title, items:[{name,title,note,photo}]}；{type:divider}。"
+        "文字裡的 {{姓名}} 會換成收件人的名字。頁首、分會資訊和退訂連結由系統加上，不要自己寫"},
+}
+
+MCP_TOOLS += [
+    _tool_def("get_my_badge", "posts:read", "查看我的名牌", "使用者自己的電子名牌：目前顯示的內容、是否在線、傳送狀態。", {}, read=True),
+    _tool_def("update_my_badge", "clubs:write", "修改我的名牌", "修改使用者自己名牌上的內容，只改 fields 裡有給的欄位。",
+              {"fields": {"type": "object", "description": "可用欄位：" + "、".join(BadgeProfile.model_fields)}}, ["fields"]),
+    _tool_def("resend_badge", "clubs:write", "重新傳送名牌內容", "把名牌目前的內容再送一次，名牌沒更新時用。限分會管理員以上。",
+              {"machine_id": _P_INT}, ["machine_id"]),
+
+    _tool_def("list_activities", "posts:read", "列出活動", "活動抽人的活動清單。限分會管理員以上。", {"club_id": _P_CLUB}, read=True),
+    _tool_def("get_activity", "posts:read", "取得活動", "一個活動的組別、參加者（是否報到；problem 是目前抽不到他的原因，null 表示可以抽）與最近的抽選結果。限分會管理員以上。",
+              {"activity_id": _P_ACT}, ["activity_id"], read=True),
+    _tool_def("save_activity", "clubs:write", "新增或修改活動", "不給 activity_id 就是新增。status 改成 ACTIVE 才能抽人，FINISHED 結束活動。"
+              "系統管理員新增時不給 club_id 就是跨分會活動。限分會管理員以上。",
+              {"activity_id": _P_ACT, "name": _P_STR, "status": {"type": "string", "enum": ["DRAFT", "ACTIVE", "FINISHED"]},
+               "club_id": _P_CLUB}),
+    _tool_def("delete_activity", "clubs:write", "刪除活動", "刪除活動與它的參加者、分組、抽選紀錄，無法復原。第一次呼叫不給 confirm_name，只回傳即將刪除的內容；"
+              "使用者同意後再帶活動名稱呼叫一次。限分會管理員以上。",
+              {"activity_id": _P_ACT, "confirm_name": _P_STR}, ["activity_id"], destructive=True),
+    _tool_def("save_activity_group", "clubs:write", "編輯活動組別", "新增（不給 group_id）、改名或刪除（delete: true，子組別一併刪除）組別。限分會管理員以上。",
+              {"activity_id": _P_ACT, "group_id": _P_STR, "name": _P_STR,
+               "parent_id": {"type": "string", "description": "新增子組別時的上層組別"}, "delete": _P_BOOL},
+              ["activity_id"], destructive=True),
+    _tool_def("update_activity_people", "clubs:write", "活動參加者與報到", "加入會員、報到、分組或移出活動，可以一次多人。限分會管理員以上。",
+              {"activity_id": _P_ACT, "usernames": {"type": "array", "items": _P_STR, "description": "帳號，見 list_members"},
+               "add": {"type": "boolean", "description": "把還不在活動裡的人加進來"},
+               "checked_in": {"type": "boolean", "description": "true 報到，false 取消報到"},
+               "group_id": {"type": "string", "description": "移到這個組別；空字串是不分組"},
+               "remove": {"type": "boolean", "description": "移出活動"}}, ["activity_id", "usernames"], destructive=True),
+    _tool_def("draw_activity", "clubs:write", "抽人亮燈", "從已報到、名牌在線的參加者中隨機抽一位，讓名牌亮燈。現場會立刻看到，請在使用者要求時才呼叫。"
+              "失敗要重試時帶上同一個 request_id，不會重抽。限分會管理員以上。",
+              {"activity_id": _P_ACT, "group_id": {"type": "string", "description": "只從這個組別（含子組別）抽"},
+               "seconds": {"type": "integer", "minimum": 1, "maximum": 60}, "request_id": _P_STR}, ["activity_id"]),
+
+    _tool_def("get_pathways", "posts:read", "查看 Pathways 目錄", "Pathways 的路徑、專案（時間、演講目標）、各級必修選修、教育系列與會議角色。",
+              {"search": {"type": "string", "description": "只列名稱符合的專案與路徑"}}, read=True),
+    _tool_def("update_pathways", "clubs:write", "修改 Pathways 目錄", "修改所有分會共用的 Pathways 目錄，只改有給的部分。限系統管理員。",
+              {"projects": {"type": "array", "items": {"type": "object"}, "description":
+                  "[{en（用英文名稱找專案）, zh, duration, objectives, objectivesEn, series}]"},
+               "paths": {"type": "array", "items": {"type": "object"}, "description": "[{code, en, zh, legacy, required: {\"1\": [專案英文名稱]}}]"},
+               "electives": _P_LEVELS, "education": _P_LEVELS,
+               "roles": {"type": "object", "description": "等級 → [{times, options: [{en, zh}]}]"},
+               "create": {"type": "boolean", "description": "找不到的專案或路徑就新增"}}, destructive=True),
+
+    _tool_def("list_accounts", "members:write", "列出會員帳號", "會員的帳號、Email、角色與審核狀態。只要姓名請用 list_members。限分會管理員以上。",
+              {"club_id": _P_CLUB, "pending": {"type": "boolean", "description": "只列待審核的註冊"},
+               "missing_email": {"type": "boolean", "description": "只列沒有 Email 的"}}, read=True),
+    _tool_def("create_members", "members:write", "建立會員帳號", "建立一般會員帳號，帳號由英文名產生，共用一組隨機臨時密碼，首次登入必須更改。限分會管理員以上。",
+              {"club_id": _P_CLUB, "members": {"type": "array", "maxItems": 100, "items": {
+                  "type": "object", "properties": {"name_zh": _P_STR, "name_en": _P_STR, "level": _P_STR},
+                  "required": ["name_zh", "name_en"]}}}, ["members"]),
+    _tool_def("update_member", "members:write", "修改會員", "修改會員的姓名、等級、Email 或在分會的角色，只改有給的。Email 會用來對應 Microsoft 登入，"
+              "請確認是本人的地址。限分會管理員以上。",
+              {"username": _P_STR, "name_zh": _P_STR, "name_en": _P_STR, "level": _P_STR,
+               "email": {"type": "string", "description": "空字串清除"},
+               "role": {"type": "string", "enum": ["club_member", "club_admin"]}, "club_id": _P_CLUB},
+              ["username"], destructive=True),
+    _tool_def("approve_member", "members:write", "核准註冊", "核准一筆待審核的註冊，對方就能登入。請先確認是使用者認識的人。限分會管理員以上。",
+              {"username": _P_STR, "club_id": {"type": "integer", "description": "系統管理員可在核准時指定分會"},
+               "role": {"type": "string", "enum": ["club_member", "club_admin"], "description": "系統管理員可在核准時指定角色"}},
+              ["username"]),
+    _tool_def("remove_member", "members:write", "移除會員或拒絕註冊", "分會管理員：把會員移出分會；系統管理員：刪除帳號；待審核的註冊：拒絕。無法復原。"
+              "第一次呼叫不給 confirm_username，只回傳即將做的事；使用者同意後再帶帳號呼叫一次。",
+              {"username": _P_STR, "confirm_username": _P_STR}, ["username"], destructive=True),
+    _tool_def("add_club_member", "members:write", "把現有帳號加進分會", "把已經有帳號的人加進分會，不影響他的其他分會。限分會管理員以上。",
+              {"who": {"type": "string", "description": "帳號或 Email"}, "club_id": _P_CLUB,
+               "role": {"type": "string", "enum": ["club_member", "club_admin"]}}, ["who"]),
+    _tool_def("set_member_clubs", "members:write", "設定所屬分會", "一次設定一個人所屬的全部分會與角色；沒列出的分會會被移除。限系統管理員。",
+              {"username": _P_STR, "memberships": {"type": "array", "items": {
+                  "type": "object", "properties": {"club_id": _P_INT, "role": {"type": "string", "enum": ["club_member", "club_admin"]}},
+                  "required": ["club_id", "role"]}}}, ["username", "memberships"], destructive=True),
+
+    _tool_def("list_emails", "email:write", "列出信件", "Email 行銷的草稿、排程與已寄出的信，含寄送與點擊數。限分會管理員以上。",
+              {"club_id": _P_CLUB, "limit": _P_INT}, read=True),
+    _tool_def("get_email", "email:write", "取得信件", "一封信的內容、收件人寄送狀態與點擊統計。限分會管理員以上。",
+              {"email_id": _P_EMAIL}, ["email_id"], read=True),
+    _tool_def("create_email", "email:write", "建立信件草稿", "建立一封 Email 草稿，不會寄出。可從範本、社群貼文（post_id，受控貼文要先核可）或舊信（copy_of）開始；"
+              "有 agenda_id 時自動帶入例會資訊與講者。也可以直接給 subject 與 blocks。日期、地點、人名以例會資料為準，不要自己編。限分會管理員以上。",
+              {"club_id": _P_CLUB, "template": {"type": "string", "enum": ["blank", "invite", "recap", "newsletter"]},
+               "post_id": _P_INT, "copy_of": _P_INT, **_EMAIL_PROPS}),
+    _tool_def("update_email", "email:write", "修改信件草稿", "修改草稿，只改有給的欄位；已排程或寄出的不能改。限分會管理員以上。",
+              {"email_id": _P_EMAIL, **_EMAIL_PROPS}, ["email_id"]),
+    _tool_def("delete_email", "email:write", "刪除信件草稿", "刪除一封還沒寄出的草稿。限分會管理員以上。",
+              {"email_id": _P_EMAIL}, ["email_id"], destructive=True),
+    _tool_def("send_test_email", "email:send", "寄測試信", "寄一封測試信給使用者自己，或本分會的一位會員。限分會管理員以上。",
+              {"email_id": _P_EMAIL, "to": {"type": "string", "description": "不給就寄給使用者自己帳號的 Email"}}, ["email_id"], outside=True),
+    _tool_def("send_email", "email:send", "寄出信件", "把草稿寄給所有收件人，或排程寄出，寄出後無法收回。第一次呼叫不給 confirm，只回傳收件人數與確認碼；"
+              "把主旨、全文、人數給使用者看過、取得明確同意後，再帶 confirm 呼叫一次。內容或名單有變動時確認碼會失效。限分會管理員以上。",
+              {"email_id": _P_EMAIL, "confirm": {"type": "string", "description": "使用者同意後，填上一次回傳的確認碼"},
+               "scheduled_at": {"type": "string", "description": "ISO 8601，例如 2027-01-15T09:00（沒寫時區就是台北時間）；不給就立即寄出"}},
+              ["email_id"], destructive=True, outside=True),
+    _tool_def("control_email", "email:send", "暫停或停止寄送", "pause 暫停、resume 繼續、stop 停止（還沒寄的人不再寄，也用來取消排程）、"
+              "retry_failed 重寄失敗的人。限分會管理員以上。",
+              {"email_id": _P_EMAIL, "action": {"type": "string", "enum": ["pause", "resume", "stop", "retry_failed"]}},
+              ["email_id", "action"], destructive=True, outside=True),
+    _tool_def("list_email_contacts", "email:write", "列出 Email 名單", "來賓名單（標籤、來源、是否退訂），以及有幾位會員可以收到信。限分會管理員以上。",
+              {"club_id": _P_CLUB, "tag": _P_STR}, read=True),
+    _tool_def("save_email_contacts", "email:write", "新增或更新來賓名單", "依 Email 新增或更新來賓。只能加入同意收信的人：先向使用者確認，再給 consent: true。"
+              "已退訂的人重新加入也不會收到信。限分會管理員以上。",
+              {"club_id": _P_CLUB, "contacts": {"type": "array", "maxItems": 500, "items": {
+                  "type": "object", "properties": {"email": _P_STR, "name": _P_STR, "tags": {"type": "array", "items": _P_STR}},
+                  "required": ["email"]}},
+               "source": {"type": "string", "description": "名單來源，例如「2027-01 例會簽到」"}, "consent": _P_BOOL},
+              ["contacts", "consent"]),
+    _tool_def("delete_email_contact", "email:write", "刪除來賓", "從來賓名單刪除一位；退訂紀錄會保留。限分會管理員以上。",
+              {"contact_id": _P_INT}, ["contact_id"], destructive=True),
+    _tool_def("email_settings", "email:write", "Email 寄件設定", "查看寄件設定；有給欄位就修改。寄件信箱限系統管理員設定，其他限分會管理員以上。",
+              {"club_id": _P_CLUB, "sender_email": _P_STR, "sender_name": _P_STR,
+               "reply_to": {"type": "string", "description": "收件人回信會寄到這裡；空字串就是寄件信箱"},
+               "footer": {"type": "string", "description": "信件頁尾，例如地址與聯絡方式"}}),
+]
+
+
 # ------------------------------------------------------------------ catalogue page
 # What the /mcp help page shows: the endpoint to paste into a client, the
 # scopes on the consent screen, and every tool with what it takes to use it.
@@ -10665,8 +12055,9 @@ _TOOL_MIN_ROLE = {
     **{n: "club_member" for n in (
         "whoami", "switch_club", "list_clubs", "get_club", "list_members", "list_meetings",
         "get_meeting", "get_agenda", "export_agenda", "get_agenda_export", "get_roles",
-        "list_posts", "get_post", "get_post_prefs", "list_post_templates", "list_agenda_templates")},
-    "create_club": "system_admin",
+        "list_posts", "get_post", "get_post_prefs", "list_post_templates", "list_agenda_templates",
+        "get_my_badge", "update_my_badge", "get_pathways")},
+    **{n: "system_admin" for n in ("create_club", "update_pathways", "set_member_clubs")},
 }
 # What the help page says about each tool. The `description` in MCP_TOOLS is
 # written for the model (ids, argument shapes, when to call it); people need
@@ -10724,6 +12115,37 @@ _TOOL_SUMMARY = {
     "list_agenda_templates": "列出分會的議程版型。",
     "save_agenda_template": "新增議程版型，或修改名稱、網頁版型與 Word 範本。",
     "delete_agenda_template": "刪除另外建立的議程版型，使用它的議程改回預設版型。",
+    "get_my_badge": "查看自己的名牌現在顯示什麼、有沒有在線。",
+    "update_my_badge": "修改自己名牌上的內容。",
+    "resend_badge": "名牌沒有更新時，把內容再送一次。",
+    "list_activities": "列出活動抽人的活動。",
+    "get_activity": "查看活動的參加者、報到、組別與抽選結果。",
+    "save_activity": "新增活動，或改名、開始、結束活動。",
+    "delete_activity": "刪除活動，會先請你確認。",
+    "save_activity_group": "新增、改名或刪除活動的組別。",
+    "update_activity_people": "把會員加進活動、報到、分組或移出。",
+    "draw_activity": "從已報到的人中抽一位，讓他的名牌亮燈。",
+    "get_pathways": "查詢 Pathways 的路徑、專案與演講目標。",
+    "update_pathways": "修改所有分會共用的 Pathways 目錄。",
+    "list_accounts": "列出會員帳號、Email 與待審核的註冊。",
+    "create_members": "一次建立多個會員帳號，附一組臨時密碼。",
+    "update_member": "修改會員的姓名、等級、Email 或角色。",
+    "approve_member": "核准待審核的註冊。",
+    "remove_member": "移除會員或拒絕註冊，會先請你確認。",
+    "add_club_member": "把已經有帳號的人加進分會。",
+    "set_member_clubs": "設定一個人所屬的全部分會與角色。",
+    "list_emails": "列出 Email 草稿、排程與已寄出的信。",
+    "get_email": "查看一封信的內容、寄送狀態與點擊。",
+    "create_email": "建立 Email 草稿，可從範本、例會、社群貼文或舊信開始。",
+    "update_email": "修改 Email 草稿。",
+    "delete_email": "刪除還沒寄出的草稿。",
+    "send_test_email": "寄一封測試信給自己或分會會員。",
+    "send_email": "寄出或排程一封信，會先請你確認人數與內容。寄出後無法收回。",
+    "control_email": "暫停、繼續或停止寄送，或重寄失敗的人。",
+    "list_email_contacts": "查看來賓名單，以及有多少會員能收到信。",
+    "save_email_contacts": "把同意收信的來賓加進名單，或更新標籤。",
+    "delete_email_contact": "從來賓名單刪除一位。",
+    "email_settings": "查看或修改寄件名稱、回信信箱與頁尾。",
 }
 _TOOL_GROUPS = (
     ("身分", ("whoami", "switch_club")),
@@ -10741,7 +12163,16 @@ _TOOL_GROUPS = (
                   "list_post_templates", "upload_post_template", "update_post_template",
                   "delete_post_template", "download_post_template", "set_post_poster_photo",
                   "make_post_poster")),
-    ("電子名牌", ("list_machines", "pair_machine", "update_machine", "retire_machine")),
+    ("Email 行銷", ("list_emails", "get_email", "create_email", "update_email", "delete_email", "send_test_email",
+                    "send_email", "control_email", "list_email_contacts", "save_email_contacts",
+                    "delete_email_contact", "email_settings")),
+    ("會員帳號", ("list_accounts", "create_members", "update_member", "approve_member", "remove_member",
+                  "add_club_member", "set_member_clubs")),
+    ("電子名牌", ("list_machines", "pair_machine", "update_machine", "retire_machine", "resend_badge",
+                  "get_my_badge", "update_my_badge")),
+    ("活動抽人", ("list_activities", "get_activity", "save_activity", "delete_activity", "save_activity_group",
+                  "update_activity_people", "draw_activity")),
+    ("Pathways", ("get_pathways", "update_pathways")),
 )
 
 

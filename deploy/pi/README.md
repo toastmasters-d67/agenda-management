@@ -45,10 +45,10 @@ Raspberry Pi 5（8 GB，Debian 12 arm64），由 Quee 提供。透過 WireGuard 
   ```
   restrict,command="/srv/club-management/ci-deploy.sh" ssh-ed25519 AAAA… github-actions-deploy
   ```
-- 更新在樹莓派背景執行，中途 VPN 斷線不影響，GitHub 會重新連上查結果。紀錄：`.deploy-runs/<run_id>-<attempt>/log`。
-- VPN 目前用的是 yutishih 的帳號（`10.66.66.3`）。同一個帳號同時只能一邊連線：部署的幾分鐘內，
-  他電腦上的 VPN 會不穩，反過來也會讓 GitHub 這邊重試。之後在樹莓派加一個 GitHub 專用的 peer，
-  換掉 `PI_WIREGUARD_CONF` 就好，程式不用改。
+- 這樣設時，更新在樹莓派背景執行，中途 VPN 斷線不影響，GitHub 會重新連上查結果。紀錄：`.deploy-runs/<run_id>-<attempt>/log`。
+- `command=` 直接設成 `update.sh` 也可以部署（2027-01-02 樹莓派上實際是這樣），`deploy-pi.sh` 兩種都認得。
+  差別是更新跟著那條 SSH 連線跑，中途斷線可能停在一半，GitHub 會重連再跑一次。
+- VPN 用 GitHub 專用的 peer（`10.66.66.10`，2027-01-02 換上），不和個人電腦共用。
 
 ## 第一次安裝
 
