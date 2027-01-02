@@ -15,7 +15,7 @@
     "docxtemplater": "^3.71.1",
     "jose": "^5.9.6",
     "jszip": "3.10.1",
-    "next": "^15.5.24",
+    "next": "^15.5.29",
     "pizzip": "^3.3.0",
     "puppeteer-core": "^25.12.0",
     "react": "^19.3.0",
