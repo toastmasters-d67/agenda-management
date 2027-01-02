@@ -18,7 +18,16 @@ const KINDS = {
 const STYLES = [
   ['classic', '經典簡約'], ['spotlight', '活動聚焦'],
   ['journal', '暖調刊物'], ['gala', '藏青典禮'],
+  ['cover', '大圖封面'], ['alternating', '圖文交錯'], ['cards', '講者卡片'],
 ];
+// 各版型的預設主色，和 api/_mail.py 的 STYLE_COLORS 相同
+const STYLE_COLOR = { alternating: '#103926', cards: '#22155e' };
+const styleColor = (id) => STYLE_COLOR[id] || '#772432';
+const STYLE_HINT = {
+  cover: '第一張圖片、大標題與按鈕組成封面，下方顯示例會資訊。建議使用主體靠右的橫圖。',
+  alternating: '圖片後接文字，中間可加小標題。圖文與講者會左右交錯，手機先顯示圖片。',
+  cards: '首組講者會排在大標題下方，手機改為單欄。沒有照片時顯示姓名首字。',
+};
 const FIELDS = ['subject', 'preheader', 'blocks', 'design', 'audience', 'agendaId'];
 const pickFields = (m) => Object.fromEntries(FIELDS.map((k) => [k, m[k]]));
 let nextKey = 1;
@@ -101,6 +110,12 @@ export default function EmailEditor({ mail, clubId, guard, reload, onBack }) {
     if (await run(() => apiJson(`/emails/${mail.id}`, { method: 'DELETE' }).then(() => '已刪除'))) { guard.current = null; onBack(); }
   }
 
+  // 主色還是版型預設值時，跟著換成新版型的預設色；自己選過的顏色不動
+  function pickStyle(id) {
+    if (id === style) return;
+    const own = draft.design.color.toLowerCase() !== styleColor(style);
+    set({ design: { ...draft.design, style: id, color: own ? draft.design.color : styleColor(id) } });
+  }
   function add(type, at = draft.blocks.length) {
     const b = { type, ...KINDS[type][1](), key: nextKey++ };
     set({ blocks: draft.blocks.toSpliced(at, 0, b) });
@@ -155,7 +170,10 @@ export default function EmailEditor({ mail, clubId, guard, reload, onBack }) {
               </select>
               <div className="field-hint">選了就會更新信裡的例會資訊與講者。</div></div>
             <div className="email-design">
-              <button className="btn-lifecycle email-jump" onClick={() => previewRef.current.focus()}>選擇版型與預覽 ↓</button>
+              <button className="btn-lifecycle email-jump" onClick={() => {
+                previewRef.current.focus();
+                previewRef.current.scrollIntoView({ block: 'start' });
+              }}>選擇版型與預覽 ↓</button>
               <label>主色 <input type="color" value={draft.design.color} onChange={(e) => set({ design: { ...draft.design, color: e.target.value } })} /></label>
               <label><input type="checkbox" checked={draft.design.logo} onChange={(e) => set({ design: { ...draft.design, logo: e.target.checked } })} /> 顯示分會 Logo</label>
             </div>
@@ -216,12 +234,13 @@ export default function EmailEditor({ mail, clubId, guard, reload, onBack }) {
           <div className="email-styles" role="group" aria-label="信件版型" style={{ '--brand': draft.design.color }}>
             {STYLES.map(([id, label]) => (
               <button key={id} type="button" aria-pressed={style === id} data-style={id}
-                onClick={() => { if (id !== style) set({ design: { ...draft.design, style: id } }); }}>
+                onClick={() => pickStyle(id)}>
                 <span className="email-mini" aria-hidden="true"><i /><i /><i /></span>
                 {label}
               </button>
             ))}
           </div>
+          {STYLE_HINT[style] && <div className="email-style-hint" role="status">{STYLE_HINT[style]}</div>}
           {previewError && <div className="form-msg is-error" role="alert">{previewError}</div>}
           <div className="email-inbox"><b>{draft.subject || '（沒有主旨）'}</b> {draft.preheader}</div>
           <iframe title="信件預覽" sandbox="" srcDoc={preview.html} className={phone ? 'phone' : ''} />
@@ -313,10 +332,14 @@ function TextField({ value, onChange }) {
 async function squarePhoto(file) {
   const img = await createImageBitmap(file).catch(() => { throw new Error('這張圖片打不開，請換一張'); });
   const side = Math.min(img.width, img.height);
-  const canvas = Object.assign(document.createElement('canvas'), { width: 168, height: 168 });
-  canvas.getContext('2d').drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 168, 168);
-  const blob = await new Promise((done) => canvas.toBlob(done, 'image/png'));
-  return new File([blob], 'speaker.png', { type: 'image/png' });
+  const pixels = Math.min(536, side);  // 信裡最大顯示 268px，留兩倍給高解析度螢幕
+  const canvas = Object.assign(document.createElement('canvas'), { width: pixels, height: pixels });
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';  // JPEG 沒有透明
+  ctx.fillRect(0, 0, pixels, pixels);
+  ctx.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, pixels, pixels);
+  const blob = await new Promise((done) => canvas.toBlob(done, 'image/jpeg', 0.85));
+  return new File([blob], 'speaker.jpg', { type: 'image/jpeg' });
 }
 
 function ImagePick({ url, clubId, onPick, small = false }) {

@@ -6,6 +6,7 @@ import email
 import email.policy
 import json
 import os
+import re
 import uuid
 
 import pytest
@@ -75,6 +76,69 @@ def test_styles_change_layout_without_changing_content_or_links():
         layouts.add(out)
         texts.add(plain)
     assert len(layouts) == len(_mail.STYLES) and len(texts) == 1
+
+
+def styled(style, blocks):
+    return _mail.render("主旨", "", _mail.clean_blocks(blocks), _mail.clean_design({"style": style}),
+                        BRAND, name="小安", track=lambda n: f"https://x/c/{n}")
+
+
+def test_cover_promotes_only_first_content_and_preserves_tracking_indices():
+    blocks = [{"type": "text", "text": "[原文](https://page.tw)"},
+              {"type": "heading", "text": "{{姓名}} <邀請>"},
+              {"type": "image", "url": "https://a.tw/1.jpg?a=1&b=2", "link": "https://photo.tw"},
+              {"type": "image", "url": "https://a.tw/2.jpg"},
+              {"type": "button", "label": "立即報名", "url": "https://join.tw"},
+              {"type": "meeting", "rows": [{"label": "時間", "value": "19:00"}]},
+              {"type": "button", "label": "更多資訊", "url": "https://more.tw"}]
+    out, plain = styled("cover", blocks)
+    assert plain == styled("classic", blocks)[1]
+    assert 'background="https://a.tw/1.jpg?a=1&amp;b=2"' in out and 'src="https://a.tw/2.jpg"' in out
+    assert out.index("小安 &lt;邀請&gt;") < out.index("立即報名") < out.index("19:00") < out.index("原文")
+    assert out.count("立即報名") == 1 and out.count("更多資訊") == 1
+    assert all(f'href="https://x/c/{i}"' in out for i in range(4))
+    assert "小安 &lt;邀請&gt;" in styled("cover", blocks[:2])[0]
+
+
+def test_alternating_pairs_leave_standalone_images_and_text_intact():
+    image = {"type": "image", "url": "https://a.tw/photo.jpg"}
+    out, _ = styled("alternating", [image, {"type": "heading", "text": "副標題", "level": 2},
+                                   {"type": "text", "text": "**第一段**"}, image,
+                                   {"type": "text", "text": "第二段"}, image])
+    assert out.index('dir="ltr" class="feature"') < out.index('dir="rtl" class="feature"')
+    assert out.count('src="https://a.tw/photo.jpg"') == 3
+    assert "副標題" in out and "<strong>第一段</strong>" in out and out.count("第二段") == 1
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 12])
+def test_speaker_pairs_preserve_odd_last_speaker_and_escape_copy(count):
+    items = [{"name": f"林老師{i}", "title": "<分享>", "photo": "https://a.tw/p.png" if i % 2 else ""}
+             for i in range(count)]
+    out, _ = styled("cards", [{"type": "text", "text": "開場"}, {"type": "speakers", "items": items}])
+    assert out.count('class="pair"') == (count + 1) // 2
+    assert out.count("&lt;分享&gt;") == count and out.count('src="https://a.tw/p.png"') == count // 2
+    assert ">林</td>" in out and out.index(f"林老師{count-1}") < out.index("開場")
+
+
+def test_new_styles_keep_spacing_on_cells_for_word():
+    blocks = [{"type": "image", "url": "https://a.tw/1.jpg"}, {"type": "heading", "text": "標題"},
+              {"type": "button", "label": "報名", "url": "https://b.tw"},
+              {"type": "meeting", "rows": [{"label": str(i), "value": "值"} for i in range(4)]},
+              {"type": "image", "url": "https://a.tw/2.jpg"}, {"type": "text", "text": "內文"},
+              {"type": "speakers", "items": [{"name": "林", "title": "講題", "note": "DL1"}]}]
+    for style in ("cover", "alternating", "cards"):
+        out, _ = styled(style, blocks)
+        assert not re.findall(r'<div style="[^"]*padding', out)     # Word ignores padding on <div>
+        assert 'align="left" class="cta"' not in out                # Word floats it over the heading
+        assert out.count("table-layout:fixed;border-radius:10px") == 1                # one panel, however many rows
+
+
+def test_color_default_follows_style_and_a_chosen_color_is_kept():
+    assert _mail.clean_design({"style": "cards"})["color"] == "#22155e"
+    blocks = _mail.clean_blocks([{"type": "button", "label": "報名", "url": "https://b.tw"}])
+    for style in ("alternating", "cards"):
+        design = _mail.clean_design({"style": style, "color": "#772432"})
+        assert 'bgcolor="#772432"' in _mail.render("主旨", "", blocks, design, BRAND)[0]
 
 
 def test_light_brand_keeps_button_color_and_readable_links():

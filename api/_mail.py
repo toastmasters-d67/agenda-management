@@ -25,8 +25,9 @@ from email.policy import SMTP
 
 MAX_BLOCKS = 60
 MAX_HTML_BYTES = 100_000        # Gmail cuts a message off at about 102 KB
-STYLES = ("classic", "spotlight", "journal", "gala")
+STYLES = ("classic", "spotlight", "journal", "gala", "cover", "alternating", "cards")
 DEFAULT_COLOR = "#772432"
+STYLE_COLORS = {"alternating": "#103926", "cards": "#22155e"}   # same list in EmailEditor.js
 PLACEHOLDER = "（請填寫"          # starter text that must be replaced before sending
 NAME_TAG = "{{姓名}}"
 NO_NAME = "朋友"
@@ -102,12 +103,12 @@ def clean_blocks(blocks) -> list:
 
 def clean_design(d) -> dict:
     d = d if isinstance(d, dict) else {}
-    color = str(d.get("color") or DEFAULT_COLOR)
-    if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
-        raise ValueError("主色要是 #RRGGBB")
     style = d.get("style", "classic")
     if style not in STYLES:
         raise ValueError("沒有這種信件風格")
+    color = str(d.get("color") or STYLE_COLORS.get(style, DEFAULT_COLOR))
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        raise ValueError("主色要是 #RRGGBB")
     return {"color": color, "logo": d.get("logo") is not False, "style": style}
 
 
@@ -170,6 +171,7 @@ def render(subject: str, preheader: str, blocks: list, design: dict, club: dict,
     size(url) -> (width, height) of a picture, or None when it cannot be read."""
     e = lambda s: html.escape(s, quote=True)
     fill = lambda s: s.replace(NAME_TAG, name.strip() or NO_NAME)
+    style = design.get("style", "classic")
     color = design["color"]
     ink, accent, tint = _palette(color)
     index = {u: n for n, u in enumerate(links(blocks))}
@@ -201,7 +203,6 @@ def render(subject: str, preheader: str, blocks: list, design: dict, club: dict,
     # Outlook for Windows lays out with Word: padding works on <td> only, margin not on <img>,
     # no max-width, no rounded corners. Keep spacing on cells.
     font = f"font-family:{_FONT};"
-    style = design.get("style", "classic")
     canvas, paper, footer = "#f0f3f6", "#ffffff", "#f8fafc"
     masthead, brand, align = paper, accent, "left"
     rule = f"border-top:6px solid {color};border-bottom:1px solid #e2e6eb;"
@@ -229,6 +230,19 @@ def render(subject: str, preheader: str, blocks: list, design: dict, club: dict,
         heading_font = "font-family:Georgia,'Songti TC','PMingLiU',serif;"
         tint, panel = "#fffbf2", "border:1px solid #d3ae67;"
         button_radius = image_radius = 2
+    elif style == "cover":
+        canvas, masthead, brand, rule = "#eee8de", "#201b19", "#fff5de", ""
+        tint, panel, button_radius = "#fff3dc", "", 6
+    elif style == "alternating":
+        canvas, paper, footer = "#e6ebe6", "#fffcf4", "#f3f1e8"
+        masthead, heading_color = paper, accent
+        heading_font = "font-family:Georgia,'Songti TC','PMingLiU',serif;"
+        heading_size, rule = 36, f"border-bottom:2px solid {accent};"
+        tint, panel, button_radius, image_radius = "#f4f1e6", "", 0, 0
+    elif style == "cards":
+        canvas, paper, footer = "#e1dbfa", "#f3efff", "#eee8ff"
+        masthead, align, rule = paper, "center", ""
+        heading_size, heading_color, button_radius = 36, brand, 32
     base = f"{font}color:#303c4d;overflow-wrap:anywhere;"
 
     def dims(url: str, width: int = 0, height: int = 0) -> str:
@@ -242,7 +256,173 @@ def render(subject: str, preheader: str, blocks: list, design: dict, club: dict,
                      f'{e(fill(s))}</div>') if s else ""
     rows, text = [], []
     hero = False
+    # Keep the plain-text alternative in author order, independent of the visual layout.
     for b in blocks:
+        t = b["type"]
+        if t == "heading" and b["text"]:
+            text.append(f"■ {fill(b['text'])}")
+        elif t == "text" and b["text"]:
+            text.append(plain(b["text"]))
+        elif t == "image" and b["url"]:
+            if b["alt"] or b["link"]:
+                text.append(" ".join(x for x in (b["alt"], b["link"]) if x))
+        elif t == "button" and b["label"] and b["url"]:
+            text.append(f"{fill(b['label'])}：{b['url']}")
+        elif t == "meeting" and b["rows"]:
+            details = [r for r in b["rows"] if r["value"]]
+            if not details:
+                continue
+            text.append("\n".join([b["title"] or "例會資訊"] + [f"{r['label']}：{r['value']}" for r in details]))
+        elif t == "speakers" and b["items"]:
+            text.append("\n".join([b["title"] or "講者"] + [
+                "- " + "｜".join(x for x in (i["name"], i["title"], i["note"]) if x) for i in b["items"]]))
+        elif t == "divider":
+            text.append("----------")
+
+    table = '<table role="presentation" cellpadding="0" cellspacing="0" border="0"'
+    grid = table + ' width="100%" style="table-layout:fixed"'
+    used = set()
+    feature_no = 0
+
+    def picture(item, width):
+        img = (f'<img src="{e(item["url"])}" alt="{e(item["alt"])}" {dims(item["url"], width=width)} '
+               f'style="display:block;width:100%;height:auto;border:0;border-radius:{image_radius}px">')
+        return f'<a href="{e(href(item["link"]))}">{img}</a>' if item["link"] else img
+
+    def button(item, left=False):
+        bg = "#ffb318" if left and color == DEFAULT_COLOR else color
+        fg = "#201b19" if bg != color else ink
+        # No align="left": Word floats such a table over the heading above it.
+        side = "" if left else 'align="center" '
+        wide = 'width="100%" ' if style == "alternating" else ""
+        return (f'{table} {wide}{side}class="cta" style="max-width:100%"><tr>'
+                f'<td align="center" bgcolor="{bg}" style="background:{bg};border-radius:{button_radius}px;'
+                f'mso-padding-alt:13px 30px"><a href="{e(href(item["url"]))}" '
+                f'style="display:block;padding:13px 30px;line-height:24px;letter-spacing:1px;{font}font-size:16px;'
+                f'font-weight:bold;color:{fg};text-decoration:none">{e(fill(item["label"]))}</a></td></tr></table>')
+
+    def first(kind, valid):
+        return next((j for j, item in enumerate(blocks) if item["type"] == kind and valid(item)), None)
+
+    def take(kind, valid):
+        j = first(kind, valid)
+        if j is not None:
+            used.add(j)
+            return blocks[j]
+
+    if style == "cover":
+        image = take("image", lambda x: x["url"])
+        headline = take("heading", lambda x: x["level"] == 1 and x["text"])
+        action = take("button", lambda x: x["label"] and x["url"])
+        hero = True
+        # A real image row for Word. Other clients use the photo behind live text.
+        background = ""
+        if image and headline:
+            background = f' background="{e(image["url"])}"'
+            rows.append(f'<!--[if mso]><tr><td>{picture(image, 600)}</td></tr><![endif]-->')
+        elif image:
+            rows.append(f'<tr><td>{picture(image, 600)}</td></tr>')
+        if headline or action:
+            title = ""
+            if headline:
+                label = e(fill(headline["text"]))
+                if image and image["link"]:
+                    label = (f'<a href="{e(href(image["link"]))}" title="{e(image["alt"])}" '
+                             f'style="color:#ffffff;text-decoration:none">{label}</a>')
+                title = (f'<h1 style="{font}font-size:39px;line-height:1.25;color:#ffffff;margin:0 0 24px;'
+                         f'max-width:340px;text-wrap:balance">{label}</h1>')
+            alt = f' aria-label="{e(image["alt"])}"' if background and image["alt"] else ""
+            # Word shows the photo in its own row, so there the title needs no height to cover it.
+            box = 'class="cover gutter" valign="middle"'
+            shade = ('style="padding:36px 32px;background-color:rgba(0,0,0,.56);'
+                     'background:linear-gradient(90deg,rgba(0,0,0,.85),rgba(0,0,0,.53) 64%,rgba(0,0,0,.12))"')
+            opening = f'<td {box} {shade}>'
+            if background:
+                opening = (f'<!--[if mso]><td {box} style="padding:28px 32px"><![endif]-->'
+                           f'<!--[if !mso]><!--><td height="340" {box} {shade}><!--<![endif]-->')
+            rows.append(
+                f'<tr><td{background}{alt} bgcolor="#201b19" style="background-size:cover;background-position:center">'
+                f'{grid}><tr>{opening}'
+                f'{title}{button(action, True) if action else ""}</td></tr></table></td></tr>')
+        if rows:
+            rows.append('<tr><td height="20" style="font-size:0">&nbsp;</td></tr>')
+
+    def feature(art, copy):
+        nonlocal feature_no
+        feature_no += 1
+        # Reverse columns visually only. Phones always read image, then copy.
+        direction = "ltr" if feature_no % 2 else "rtl"
+        return (f'{grid} dir="{direction}" class="feature"><tr>'
+                f'<td class="stack" dir="ltr" width="50%" valign="middle">{art}</td>'
+                f'<td class="stack" dir="ltr" width="50%" valign="middle">'
+                f'{grid}><tr><td style="padding:14px 20px;{base}font-size:15px;line-height:1.65">'
+                f'<div style="font:italic bold 34px Georgia,serif;color:#ac3325;margin-bottom:8px">{feature_no:02}</div>'
+                f'{copy}</td></tr></table></td></tr></table>')
+
+    def speaker_grid(items):
+        cards = []
+        for n, item in enumerate(items):
+            bg = ("#d5c0ff", "#d1f982")[n % 2]
+            name = e(item["name"])
+            if item["photo"]:
+                width = 268 if style == "alternating" else 248
+                art = (f'<img src="{e(item["photo"])}" alt="" width="{width}" height="{width}" '
+                       'style="display:block;width:100%;height:auto;border-radius:12px">')
+            else:
+                tile = bg if style == "cards" else "#e5e9db"
+                art = (f'{table} width="100%"><tr><td height="150" align="center" valign="middle" bgcolor="{tile}" '
+                       f'style="background:{tile};border-radius:12px;{font}color:{heading_color};font-size:54px;'
+                       f'line-height:1;font-weight:bold">{e(item["name"][:1]) or f"{n+1:02}"}</td></tr></table>')
+            line = f'style="{base}line-height:1.5;'
+            copy = (f'{grid}><tr><td {line}font-size:23px;font-weight:bold;color:{heading_color}">{name}</td></tr>'
+                    + (f'<tr><td style="padding:4px 0 6px">{grid}><tr><td width="4" bgcolor="{bg}"></td>'
+                       f'<td {line}padding-left:8px;font-size:15px;font-weight:bold;color:{accent}">{e(item["title"])}'
+                       '</td></tr></table></td></tr>' if item["title"] else "")
+                    + (f'<tr><td {line}font-size:14px;color:#495368">{e(item["note"]).replace(chr(10), "<br>")}</td></tr>'
+                       if item["note"] else "") + '</table>')
+            if style == "alternating":
+                cards.append(feature(art, copy))
+            else:
+                cards.append(f'<td class="stack" valign="top" style="padding:6px">{table} width="100%" bgcolor="#ffffff" '
+                             f'style="table-layout:fixed;border-radius:16px"><tr><td style="padding:4px">{art}</td></tr>'
+                             f'<tr><td style="padding:8px 16px 16px">{copy}</td></tr></table></td>')
+        if style == "alternating":
+            return "".join(cards)
+        pairs = []
+        for j in range(0, len(cards), 2):
+            width = 268 if j + 1 == len(cards) else 536
+            pairs.append(f'{table} class="pair" align="center" width="{width}" style="table-layout:fixed">'
+                         f'<tr>{"".join(cards[j:j+2])}</tr></table>')
+        return "".join(pairs)
+
+    def facts(details):
+        bg, fg = (color, ink) if style == "cards" else (tint, heading_color)
+        entries = []
+        for r in details:
+            value = e(r["value"]).replace(chr(10), "<br>")
+            entries.append(f'<td class="stack" valign="middle" align="center" '
+                           f'style="padding:10px 6px;{font}font-size:13px;color:{fg}">{e(r["label"])}'
+                           f'<div style="font-size:17px;font-weight:bold;line-height:1.5">{value}</div></td>')
+        lines = "".join(f'<tr><td>{grid}><tr>{"".join(entries[j:j+3])}</tr></table></td></tr>'
+                        for j in range(0, len(entries), 3))
+        return f'{table} width="100%" bgcolor="{bg}" style="table-layout:fixed;border-radius:10px">{lines}</table>'
+
+    # Promote featured content without changing the draft or the tracked link indices.
+    order = list(range(len(blocks)))
+    if style == "cards":
+        heading = first("heading", lambda x: x["level"] == 1 and x["text"])
+        speakers = first("speakers", lambda x: x["items"])
+        if speakers is not None:
+            featured = [j for j in (heading, speakers) if j is not None]
+            order = featured + [j for j in order if j not in featured]
+    elif style == "cover":
+        meeting = first("meeting", lambda x: any(r["value"] for r in x["rows"]))
+        if meeting is not None:
+            order.insert(0, order.pop(meeting))
+    for pos in order:
+        if pos in used:
+            continue
+        b = blocks[pos]
         t = b["type"]
         if t == "heading" and b["text"]:
             level = b["level"]
@@ -255,33 +435,40 @@ def render(subject: str, preheader: str, blocks: list, design: dict, club: dict,
                 rows.append(f'<tr><td class="gutter" align="center" bgcolor="{color}" '
                             f'style="background:{color};padding:{top}px 32px 32px">{title}</td></tr>'
                             '<tr><td height="20" style="font-size:0;line-height:0">&nbsp;</td></tr>')
+            elif style == "cards" and level == 1:
+                rows.append(cell(f'<div style="text-align:center">{title}'
+                                 '<div style="margin:12px auto 0;width:96px;border-top:6px solid #b0ed32"></div></div>',
+                                 "0 32px 22px"))
             elif style == "gala" and level == 1:
                 rows.append(cell(f'<div style="text-align:center">{title}'
                                  '<div style="color:#997431;font-size:14px">— ◆ —</div></div>', "8px 32px 14px"))
             else:
                 rows.append(cell(title, "12px 32px 14px"))
-            text.append(f"■ {fill(b['text'])}")
         elif t == "text" and b["text"]:
             rows.append(cell(paragraphs(b["text"]), "4px 32px 0"))
-            text.append(plain(b["text"]))
         elif t == "image" and b["url"]:
-            img = (f'<img src="{e(b["url"])}" alt="{e(b["alt"])}" {dims(b["url"], width=536)} '
-                   f'style="display:block;width:100%;max-width:536px;height:auto;border:0;border-radius:{image_radius}px">')
-            if b["link"]:
-                img = f'<a href="{e(href(b["link"]))}">{img}</a>'
-            rows.append(cell(img, "8px 32px 16px"))
-            if b["alt"] or b["link"]:
-                text.append(" ".join(x for x in (b["alt"], b["link"]) if x))
+            if style == "alternating":
+                j = pos + 1
+                copy = ""
+                if j < len(blocks) and blocks[j]["type"] == "heading" and blocks[j]["level"] == 2:
+                    copy = sub(blocks[j]["text"])
+                    j += 1
+                if j < len(blocks) and blocks[j]["type"] == "text" and blocks[j]["text"]:
+                    copy += paragraphs(blocks[j]["text"])
+                    j += 1
+                if copy:
+                    used.update(range(pos + 1, j))
+                    rows.append(cell(feature(picture(b, 268), copy), "8px 32px 16px"))
+                    continue
+            rows.append(cell(picture(b, 536), "8px 32px 16px"))
         elif t == "button" and b["label"] and b["url"]:
-            rows.append(cell(
-                '<table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" class="cta" style="max-width:100%"><tr>'
-                f'<td align="center" bgcolor="{color}" style="background:{color};border-radius:{button_radius}px;mso-padding-alt:13px 30px"><a href="{e(href(b["url"]))}" '
-                f'style="display:block;padding:13px 30px;line-height:24px;letter-spacing:1px;{font}font-size:16px;font-weight:bold;color:{ink};'
-                f'text-decoration:none">{e(fill(b["label"]))}</a></td></tr></table>', "10px 32px 32px"))
-            text.append(f"{fill(b['label'])}：{b['url']}")
+            rows.append(cell(button(b), "10px 32px 32px"))
         elif t == "meeting" and b["rows"]:
             details = [r for r in b["rows"] if r["value"]]
             if not details:
+                continue
+            if style in ("cards", "cover", "alternating"):
+                rows.append(cell(sub(b["title"]) + facts(details), "8px 32px 20px"))
                 continue
             trs = "".join(
                 f'<tr><td width="24%" valign="top" style="{font}font-size:14px;line-height:26px;color:#546174;'
@@ -294,8 +481,13 @@ def render(subject: str, preheader: str, blocks: list, design: dict, club: dict,
                 f'{panel}">{sub(b["title"])}'
                 '<table role="presentation" width="100%" style="table-layout:fixed" cellpadding="0" cellspacing="0" '
                 f'border="0">{trs}</table></td></tr></table>', "8px 32px 20px"))
-            text.append("\n".join([b["title"] or "例會資訊"] + [f"{r['label']}：{r['value']}" for r in details]))
         elif t == "speakers" and b["items"]:
+            if style in ("cards", "alternating"):
+                section = sub(b["title"])
+                if style == "cards" and section:
+                    section = f'<div style="text-align:center">{section}</div>'
+                rows.append(cell(section + speaker_grid(b["items"]), "8px 32px 16px"))
+                continue
             trs = []
             for n, i in enumerate(b["items"], 1):
                 line = "border-top:1px solid #e2e6eb;" if n > 1 else ""
@@ -315,15 +507,11 @@ def render(subject: str, preheader: str, blocks: list, design: dict, club: dict,
                     + "</td></tr>")
             rows.append(cell(sub(b["title"]) + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
                              f'border="0">{"".join(trs)}</table>', "8px 32px 16px"))
-            text.append("\n".join([b["title"] or "講者"] + [
-                "- " + "｜".join(x for x in (i["name"], i["title"], i["note"]) if x) for i in b["items"]]))
         elif t == "divider":
             rows.append(cell('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
                              '<td height="1" bgcolor="#e2e6eb" style="height:1px;background:#e2e6eb;font-size:0;line-height:0">'
                              '&nbsp;</td></tr></table>',
                              "12px 32px 20px"))
-            text.append("----------")
-
     logo = (f'<td valign="middle" style="padding:0 12px 0 0"><img src="{e(club["logo"])}" alt="" {dims(club["logo"], height=44)} '
             'style="display:block;height:44px;width:auto;max-width:108px;object-fit:contain;border:0"></td>') if design["logo"] and club.get("logo") else ""
     why = f"你會收到這封信，是因為你是{club['name']}的會員，或曾留下 Email 同意收到我們的消息。"
@@ -342,6 +530,10 @@ def render(subject: str, preheader: str, blocks: list, design: dict, club: dict,
         '<style>@media only screen and (max-width:480px){.outer{padding:0!important}'
         '.gutter{padding-left:20px!important;padding-right:20px!important}'
         '.details{padding:14px!important}h1{font-size:25px!important}'
+        '.stack{display:block!important;box-sizing:border-box;width:100%!important}.pair{width:100%!important}'
+        '.cover{height:auto!important;padding-top:68px!important;padding-bottom:36px!important;'
+        'background:linear-gradient(90deg,rgba(0,0,0,.8),rgba(0,0,0,.5))!important}'
+        '.cover h1{font-size:30px!important;max-width:80%!important}'
         '.cta{width:100%!important;table-layout:fixed}}</style>'
         f"<title>{e(fill(subject))}</title></head>"
         f'<body style="margin:0;padding:0;background:{canvas}">'

@@ -12279,7 +12279,7 @@ _EMAIL_PROPS = {
     "subject": {"type": "string", "maxLength": 200},
     "preheader": {"type": "string", "maxLength": 200, "description": "收件匣裡主旨後面的預覽文字"},
     "agenda_id": {"type": "integer", "description": "綁定的例會"},
-    "design": {"type": "object", "description": "{color: \"#RRGGBB\" 主色, logo: 是否顯示分會 Logo, style: classic 經典簡約 / spotlight 活動聚焦 / journal 暖調刊物 / gala 藏青典禮}"},
+    "design": {"type": "object", "description": "{color: \"#RRGGBB\" 主色, logo: 是否顯示分會 Logo, style: classic 經典簡約 / spotlight 活動聚焦 / journal 暖調刊物 / gala 藏青典禮 / cover 大圖封面 / alternating 圖文交錯 / cards 講者卡片；color 不填就用該風格的預設色}"},
     "audience": {"type": "object", "description": "寄給誰：{members: 本分會會員, contacts: 來賓名單, tags: [只寄有這些標籤之一的來賓]}"},
     "blocks": {"type": "array", "items": {"type": "object"}, "description":
         "信件內容，由上到下；會整份取代。種類："
