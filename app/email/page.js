@@ -199,6 +199,63 @@ function NewMail({ clubId, onClose, onOpen }) {
   );
 }
 
+// A club picks its own mailbox by entering a code sent to it.
+function SenderCode({ path, settings, onDone }) {
+  const [open, setOpen] = useState(!settings.senderEmail);
+  const [email, setEmail] = useState('');
+  const [code, setCode] = useState('');
+  const [sentTo, setSentTo] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(['', '']);
+
+  async function call(url, body, then) {
+    setBusy(true);
+    setMsg(['', '']);
+    try { then(await apiJson(path.replace('/email-settings', `/email-settings/${url}`), { method: 'POST', body })); }
+    catch (err) { setMsg(['is-error', err.message]); }
+    finally { setBusy(false); }
+  }
+  const sendCode = (address) => call('sender', { email: address }, (r) => {
+    setSentTo(r.email);
+    setCode('');
+    setMsg(['is-success', `驗證碼已寄到 ${r.email}，15 分鐘內有效`]);
+  });
+  function submit(e) {
+    e.preventDefault();
+    if (!sentTo) { sendCode(email); return; }
+    call('sender/confirm', { code }, (r) => {
+      onDone(r.senderEmail);
+      setSentTo('');
+      setEmail('');
+      setOpen(false);
+      setMsg(['is-success', '寄件信箱已設定']);
+    });
+  }
+
+  return (
+    <form className="table-card email-settings" onSubmit={submit}>
+      <div className="modal-field"><label htmlFor="esOwn">寄件信箱</label>
+        {settings.senderEmail && <div>{settings.senderEmail} {!open && <button type="button" className="badge-link" onClick={() => { setOpen(true); setMsg(['', '']); }}>更換</button>}</div>}
+        {open && !sentTo && (<>
+          <input id="esOwn" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder={`club@${settings.senderDomain}`} />
+          <div className="field-hint">填分會自己的 @{settings.senderDomain} 信箱，系統會寄驗證碼過去。一個信箱只能給一個分會。</div>
+        </>)}
+        {open && sentTo && (<>
+          <input id="esOwn" required inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} autoFocus
+            title="6 位數字" aria-label="驗證碼" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} placeholder="6 位數驗證碼" />
+          <div className="field-hint">
+            <button type="button" className="badge-link" disabled={busy} onClick={() => sendCode(sentTo)}>重新寄送</button>{' '}
+            <button type="button" className="badge-link" disabled={busy} onClick={() => { setSentTo(''); setMsg(['', '']); }}>改用其他信箱</button>
+          </div>
+        </>)}
+      </div>
+      <div className="modal-actions"><span className={`form-msg ${msg[0]}`} role="status">{msg[1]}</span>
+        {open && settings.senderEmail && !sentTo && <button type="button" className="btn-modal-cancel" onClick={() => setOpen(false)}>取消</button>}
+        {open && <button className="btn-modal-save" disabled={busy}>{busy ? '處理中…' : sentTo ? '確認' : '寄驗證碼'}</button>}</div>
+    </form>
+  );
+}
+
 function Settings({ clubId }) {
   const [s, setS] = useState(null);
   const [msg, setMsg] = useState(['', '']);
@@ -216,12 +273,14 @@ function Settings({ clubId }) {
     } catch (err) { setMsg(['is-error', err.message]); }
   }
 
-  return (
+  const byCode = !s.canSetSender && s.canVerifySender;
+  return (<>
+    {byCode && <SenderCode path={path} settings={s} onDone={(senderEmail) => setS((old) => ({ ...old, senderEmail }))} />}
     <form className="table-card email-settings" onSubmit={save}>
       {s.unavailable && <div className="email-notice">{s.unavailable}</div>}
-      <div className="modal-field"><label htmlFor="esFrom">寄件信箱</label>
+      {!byCode && <div className="modal-field"><label htmlFor="esFrom">寄件信箱</label>
         <input id="esFrom" type="email" {...field('senderEmail')} disabled={!s.canSetSender} placeholder={s.senderDomain ? `club@${s.senderDomain}` : ''} />
-        <div className="field-hint">{s.canSetSender ? '要是 Microsoft 365 裡已開放給這個系統寄信的信箱，一個信箱只能給一個分會。' : '由系統管理員設定。'}</div></div>
+        <div className="field-hint">{s.canSetSender ? '要是 Microsoft 365 裡已開放給這個系統寄信的信箱，一個信箱只能給一個分會。' : '由系統管理員設定。'}</div></div>}
       <div className="modal-field"><label htmlFor="esName">寄件人名稱</label>
         <input id="esName" maxLength={100} {...field('senderName')} placeholder={s.clubName} /></div>
       <div className="modal-field"><label htmlFor="esReply">回信寄到</label>
@@ -231,5 +290,5 @@ function Settings({ clubId }) {
         <div className="field-hint">每封信最下面都會有分會名稱、這段文字和取消訂閱連結。</div></div>
       <div className="modal-actions"><span className={`form-msg ${msg[0]}`} role="status">{msg[1]}</span><button className="btn-modal-save">儲存設定</button></div>
     </form>
-  );
+  </>);
 }

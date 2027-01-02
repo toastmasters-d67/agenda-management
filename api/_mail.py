@@ -368,6 +368,33 @@ def fill_name(s: str, name: str) -> str:
     return s.replace(NAME_TAG, name.strip() or NO_NAME)
 
 
+def account_mail(title: str, lines: list, label: str, url: str, ignore: str) -> tuple:
+    """(html, text) of an email from the platform itself: one button, or without a url, `label` as a code."""
+    e = lambda s: html.escape(s, quote=True)
+    font = "font-family:'PingFang TC','Microsoft JhengHei',Arial,sans-serif;"
+    cell = lambda pad, body, more="": f'<tr><td style="padding:{pad};{font}{more}">{body}</td></tr>'
+    small = "font-size:13px;line-height:1.7;color:#546174;"
+    out = (
+        '<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(title)}</title></head>'
+        '<body style="margin:0;padding:0;background:#f0f3f6">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f0f3f6">'
+        '<tr><td align="center" style="padding:32px 12px">'
+        '<table role="presentation" width="480" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff"'
+        ' style="width:100%;max-width:480px;border-top:5px solid #772432">'
+        + cell("30px 32px 4px", e(title), "font-size:22px;line-height:1.4;font-weight:bold;color:#1f2937;")
+        + "".join(cell("10px 32px 0", e(x), "font-size:16px;line-height:1.75;color:#273449;") for x in lines)
+        + (cell("20px 32px", e(label), "font-size:32px;line-height:1.3;font-weight:bold;letter-spacing:6px;color:#772432;") if not url else
+          '<tr><td style="padding:24px 32px"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>'
+          '<td bgcolor="#772432" style="border-radius:6px;padding:13px 28px;mso-padding-alt:13px 28px">'
+          f'<a href="{e(url)}" style="{font}font-size:16px;font-weight:bold;color:#ffffff;text-decoration:none">'
+          f'{e(label)}</a></td></tr></table></td></tr>'
+          + cell("0 32px 8px", f'按鈕打不開時，請複製這個網址：<br><a href="{e(url)}" style="color:#004165;word-break:break-all">{e(url)}</a>', small))
+        + cell("8px 32px 30px", e(ignore), small)
+        + "</table></td></tr></table></body></html>")
+    return out, "\n\n".join([title, *lines, f"{label}：{url}" if url else label, ignore])
+
+
 def build_mime(sender: str, sender_name: str, to: str, to_name: str, subject: str, html_body: str,
                text_body: str, reply_to: str = "", unsubscribe: str = "") -> bytes:
     def addr(a, n=""):

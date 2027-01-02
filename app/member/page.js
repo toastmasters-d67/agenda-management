@@ -32,6 +32,9 @@ let msRowKey = 0;
 const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g,
   (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+// A string as an argument inside an onclick="…" attribute.
+const jsArg = (v) => escHtml(JSON.stringify(String(v ?? '')));
+
 const LEVEL_CONFIG = [
   { key: 'TM', label: 'TM', color: '#a9b2b1' },
   { key: 'L1', label: 'Level 1', color: '#93c5fd' },
@@ -369,14 +372,14 @@ function renderList() {
     const others = (m.memberships || []).filter((x) => x.clubId !== m.clubId);
     const roleLabel = ROLE_LABEL[m.role] || m.role;
     const actions = isPending
-      ? `<button class="btn-approve-row" onclick="window.__memberApprove('${m.username}')">批准</button>
-         <button class="btn-reject-row"  onclick="window.__memberReject('${m.username}')">拒絕</button>`
+      ? `<button class="btn-approve-row" onclick="window.__memberApprove(${jsArg(m.username)})">批准</button>
+         <button class="btn-reject-row"  onclick="window.__memberReject(${jsArg(m.username)})">拒絕</button>`
       : (canEdit
-          ? `<button class="btn-edit-row" onclick="window.__memberOpenModal('${m.username}')">
+          ? `<button class="btn-edit-row" onclick="window.__memberOpenModal(${jsArg(m.username)})">
               <svg class="btn-edit-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
               <span class="btn-edit-label">編輯</span>
              </button>
-             <button class="btn-del-row" onclick="window.__memberDelete('${m.username}')" title="${removeTitle}" ${cantRemove ? 'disabled' : ''}>
+             <button class="btn-del-row" onclick="window.__memberDelete(${jsArg(m.username)})" title="${removeTitle}" ${cantRemove ? 'disabled' : ''}>
                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
              </button>`
           : '—');
@@ -384,16 +387,17 @@ function renderList() {
     <tr>
       <td>
         <div class="td-member">
-          <div class="mc-avatar">${(m.nameZh || m.username).charAt(0)}</div>
+          <div class="mc-avatar">${escHtml((m.nameZh || m.username).charAt(0))}</div>
           <div>
-            <div class="mc-name-zh">${m.nameZh || '—'}</div>
-            <div class="mc-name-en">${m.nameEn || '—'}</div>
-            <div class="mc-username">@${m.username}</div>
+            <div class="mc-name-zh">${escHtml(m.nameZh) || '—'}</div>
+            <div class="mc-name-en">${escHtml(m.nameEn) || '—'}</div>
+            <div class="mc-username">@${escHtml(m.username)}</div>
+            ${m.verifyEmail ? `<div class="mc-username">等待本人驗證信箱：${escHtml(m.verifyEmail)}</div>` : ''}
             ${showRole ? `<div class="mc-role-inline">${roleLabel}</div>` : ''}
           </div>
         </div>
       </td>
-      <td class="col-level"><span class="level-badge">${m.level || 'TM'}</span></td>
+      <td class="col-level"><span class="level-badge">${escHtml(m.level) || 'TM'}</span></td>
       ${showRole ? `<td class="col-role"><span class="role-badge ${m.role}">${roleLabel}</span></td>` : ''}
       <td class="col-club" style="font-size:12px;color:${m.clubName ? '#0f172a' : '#94a3b8'}">${escHtml(m.clubName) || (isPending ? '未選擇（待系統管理員分派）' : '—')}${others.length ? `<div class="mc-other-clubs">另屬：${others.map((o) => escHtml(o.clubName)).join('、')}</div>` : ''}</td>
       <td class="col-actions td-actions">${actions}</td>
@@ -927,7 +931,7 @@ export default function MemberPage() {
             <label>Email <span id="fMsLinked" style={{ color: '#16a34a', fontWeight: 600, marginLeft: 6 }}></span></label>
             <input type="email" id="fEmail" placeholder="name@example.com" />
             <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4, lineHeight: 1.5 }}>
-              用 Microsoft 帳號第一次登入時，會依這個 Email 找到對應的帳號。
+              用 Microsoft 帳號第一次登入時，會依這個 Email 找到對應的帳號；忘記密碼的重設信也寄到這裡。
             </div>
           </div>
           </div>

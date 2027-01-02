@@ -880,6 +880,8 @@ New-ServicePrincipal -AppId <應用程式識別碼> -ObjectId <企業應用程�
 # 每個分會的寄件信箱做一次
 Set-Mailbox club@example.org -CustomAttribute1 "ClubMail"
 New-ManagementScope -Name "Club Mail Senders" -RecipientRestrictionFilter "CustomAttribute1 -eq 'ClubMail'"
+# 共用信箱如果都是分會用的，上面兩行可以改成這行，新信箱會自動納入：
+# New-ManagementScope -Name "Club Mail Senders" -RecipientRestrictionFilter "RecipientTypeDetails -eq 'SharedMailbox'"
 New-ManagementRoleAssignment -App <企業應用程式的物件識別碼> -Role "Application Mail.Send" -CustomResourceScope "Club Mail Senders"
 # 應該看到 InScope = True；換一個不該開放的信箱應該是 False
 Test-ServicePrincipalAuthorization -Identity <企業應用程式的物件識別碼> -Resource club@example.org
@@ -887,7 +889,20 @@ Test-ServicePrincipalAuthorization -Identity <企業應用程式的物件識別�
 
 3. 樹莓派的 `.env` 填 `MAIL_TENANT_ID`、`MAIL_CLIENT_ID`、`MAIL_CLIENT_SECRET`、`MAIL_SENDER_DOMAIN`，重建 api 容器。權限生效可能要等 30 分鐘到 2 小時。
 4. 網域的 DNS 要有 SPF、DKIM（Microsoft 365 Defender 裡啟用）與 DMARC，否則容易進垃圾信。
-5. 系統管理員在 `/email` 的「寄件設定」替每個分會填寄件信箱，再寄一封測試信。
+5. 分會管理員在 `/email` 的「寄件設定」填自己分會的信箱，輸入寄到那個信箱的 6 位數驗證碼就設定完成（15 分鐘內有效、最多試 5 次），再寄一封測試信。能收到驗證碼才能設定，所以不能冒用別的分會。系統管理員可以不經驗證碼直接指定。
+6. 忘記密碼與註冊驗證信（見「用 Email 重設密碼與驗證註冊」）另用一個系統信箱，例如 `noreply@…`：同樣加上 `ClubMail` 標記，填進 `MAIL_SYSTEM_SENDER`。
+
+## 用 Email 重設密碼與驗證註冊
+
+需要上面的 Microsoft 365 設定加上 `MAIL_SYSTEM_SENDER`；沒設定時登入頁不提供信箱驗證，忘記密碼會請使用者找分會管理員。
+
+- **忘記密碼**：在登入頁輸入帳號或 Email，信寄到 `users.email`，連結 1 小時內有效。不論帳號存不存在，回應都一樣。帳號沒有登記 Email 就不會寄。
+- **註冊的第二種審核方式**：選「信箱驗證」，填 `SIGNUP_EMAIL_DOMAIN`（預設 `toastmasters.org.tw`）的信箱並選分會。打開信中連結（24 小時內有效）、設定密碼後帳號直接啟用，以一般會員加入所選分會。驗證前是普通的 `pending` 帳號，管理員仍可批准或拒絕。
+- **密碼在連結頁才設定**，不在註冊表單：冒用別人信箱註冊的人拿不到密碼，信箱主人誤按也不會替對方啟用帳號。
+- 連結只能用一次，資料庫（`account_tokens`）只存雜湊值。打開連結不會改變任何東西，信箱的掃描程式點了也沒關係。未驗證的地址放在 `users.verify_email`，驗證後才寫進 `users.email`。
+- 重設後，那個帳號先前的網頁登入全部失效（`users.sessions_from`）。已授權的 MCP 連線不受影響。
+- 同一信箱每分鐘 1 封、每小時 5 封；每種信全站每小時 200 封。
+- 因為重設信寄到 `users.email`，分會管理員不能修改其他管理員的 Email。
 
 ---
 
@@ -1048,7 +1063,7 @@ https://<你的網域>/api/mcp
 | `remove_member` | `members:write` | 移除會員或拒絕註冊；帶 `confirm_username` 才執行 |
 | `set_member_clubs` | `members:write` | 設定一個人所屬的全部分會。限系統管理員 |
 | `list_emails` / `get_email` / `create_email` / `update_email` / `delete_email` | `email:write` | Email 行銷的信件，`blocks` 格式與編輯頁相同。分會管理員以上 |
-| `list_email_contacts` / `save_email_contacts` / `delete_email_contact` / `email_settings` | `email:write` | 來賓名單與寄件設定（寄件信箱限系統管理員） |
+| `list_email_contacts` / `save_email_contacts` / `delete_email_contact` / `email_settings` | `email:write` | 來賓名單與寄件設定（寄件信箱限系統管理員；分會管理員在網站用驗證碼設定） |
 | `send_test_email` / `control_email` | `email:send` | 測試信（只能寄給自己或本分會會員）；暫停、繼續、停止、重寄失敗的人 |
 | `send_email` | `email:send` | 第一次呼叫只回傳人數與確認碼，帶 `confirm` 才寄出或排程 |
 | `delete_post` | `posts:write` | 從系統刪除一則貼文（草稿或已發布的都可以），與網頁的刪除相同。只刪系統紀錄，已發到社群平台上的貼文不受影響——本系統不管理發布之後的社群貼文 |
@@ -1153,7 +1168,7 @@ https://<你的網域>/api/mcp
 ### 特殊規則
 
 - `admin` 帳號由 migration `0002` 初始化，**不可刪除，不可變更角色**
-- 自行註冊的用戶預設 `status = 'pending'`，**無法登入**，需由 `club_admin` 或 `system_admin` 審核通過 (`approve`) 才能登入
+- 自行註冊的用戶預設 `status = 'pending'`，**無法登入**，需由 `club_admin` 或 `system_admin` 審核通過 (`approve`)，或用 `toastmasters.org.tw` 信箱收信驗證後才能登入
 - 註冊時「所屬分會」為**選填**（全新部署還沒有分會時也能註冊）：有選分會的申請由該分會的 `club_admin` 審核；沒選的只有 `system_admin` 看得到
 - `system_admin` 審核時可同時指定角色與分會（`club_admin` 必須有分會）；`club_admin` 審核一律以 `club_member` 身分加入自己的分會
 - 管理員直接建立（`POST /api/users`）的帳號 `must_change_pw = true`，首次登入後系統強制導向改密碼頁面
@@ -1166,7 +1181,7 @@ https://<你的網域>/api/mcp
 | status | 說明 |
 |--------|------|
 | `active` | 正常，可登入 |
-| `pending` | 自行註冊，等待管理員審核 |
+| `pending` | 自行註冊，等待管理員審核或本人驗證信箱 |
 
 ### 前端 UI 規則
 
@@ -1198,6 +1213,8 @@ https://<你的網域>/api/mcp
 | `MS_CLIENT_ID` / `MS_CLIENT_SECRET` | Microsoft 登入用的 Entra App（見「Microsoft 帳號登入」）。**選填**：沒設就不顯示 Microsoft 按鈕 |
 | `MAIL_TENANT_ID`／`MAIL_CLIENT_ID`／`MAIL_CLIENT_SECRET` | 選填，Email 行銷寄信用的 Entra App（見「Email 行銷」）。只設在長駐的站台 |
 | `MAIL_SENDER_DOMAIN` | 選填，同上：寄件信箱的網域，例如 `toastmasters.org.tw` |
+| `MAIL_SYSTEM_SENDER` | 選填，寄重設密碼信與註冊驗證信的信箱（見「用 Email 重設密碼與驗證註冊」） |
+| `SIGNUP_EMAIL_DOMAIN` | 選填，哪個網域的信箱可以自行驗證註冊；預設 `toastmasters.org.tw`，設成空字串就關閉 |
 | `MCP_TOKEN_SECRET` | 簽 MCP access token 的密鑰（`python -c "import secrets; print(secrets.token_urlsafe(48))"`）。**必須和 `JWT_SECRET` 不同**；正式站與預覽站建議各用一把。未設定時 MCP 與 OAuth 端點回 503，其他功能不受影響 |
 | `DEVICE_BOOTSTRAP_KEY` | 選填，電子名牌的 MQTT 註冊用：和韌體約定的 64 字元固定字串（見「機台管理」） |
 | `DEVICE_JWT_PRIVATE_KEY_FILE` | 選填，同上：簽裝置 JWT 的 RSA 私鑰檔（`device-jwt-private.pem`）的路徑 |
@@ -1523,6 +1540,7 @@ DATABASE_URL=postgresql://user:pass@ep-xxx-pooler.../neondb?sslmode=require
 | 頁面（Vercel URL） | 檔案 | 說明 | 最低權限 |
 |--------------------|------|------|----------|
 | `/login` | `app/login/page.js` | 登入 / 自行註冊（送出後需等待審核）/ Microsoft 登入與申請；支援 `?next=` 回跳 | 無 |
+| `/reset-password` | `app/reset-password/page.js` | 信中連結的目的地：重設密碼、確認註冊並設定密碼 | 信中的 token |
 | `/home` | `app/home/page.js` | 會務管理 Dashboard，含統計卡片、議程列表 | 任何登入用戶 |
 | `/index` | `app/agenda/page.js` | 議程表產生器，即時預覽並可匯出 PDF / JPG | 任何登入用戶 |
 | `/roles` | `app/roles/page.js` | 角色安排，多場例會 × 角色矩陣，人選可下拉選取或自由輸入 | `club_admin`（寫入） |
@@ -1550,6 +1568,10 @@ DATABASE_URL=postgresql://user:pass@ep-xxx-pooler.../neondb?sslmode=require
 | 方法 | 路徑 | 說明 | 權限 |
 |------|------|------|------|
 | POST | `/api/auth/register` | 自行註冊；帳號預設 `status=pending`，**需審核後才能登入**；`club_id` 選填 | 無 |
+| GET  | `/api/auth/email/config` | 能否用 Email 重設密碼、哪個網域可驗證註冊（`{reset, signupDomain}`） | 無 |
+| POST | `/api/auth/register/email` | 用指定網域的信箱註冊，寄出驗證信；再送一次會重寄 | 無 |
+| POST | `/api/auth/forgot-password` | `{account}`（帳號或 Email），寄重設密碼信；回應不透露帳號是否存在 | 無 |
+| POST | `/api/auth/email-link`、`/api/auth/email-link/complete` | 查詢信中連結的用途；設定新密碼（註冊的同時啟用帳號） | 信中的 token |
 | POST | `/api/auth/login` | 登入，回傳 JWT token（有效期 24 小時）；`pending` 帳號拒絕登入 | 無 |
 | GET  | `/api/auth/verify` | 驗證 token，回傳 username / role / club_id / must_change_pw / has_password | 已登入 |
 | PUT  | `/api/auth/change-password` | 修改自己的密碼；成功後清除 `must_change_pw` 旗標。帳號沒有密碼時不需 `old_password` | 已登入 |
@@ -1845,6 +1867,8 @@ CREATE TABLE agendas (
 | `machine_operations` | `0032` | 每次送給名牌的 `REGISTER`／`PROFILE_UPDATE`：operationId、狀態、錯誤代碼、期限 |
 | `activities`、`activity_groups`、`activity_participants` | `0032` | 活動（`DRAFT`／`ACTIVE`／`FINISHED`）、多層組別、參加者與報到時間。`club_id` 是 NULL 表示跨分會（`0033`） |
 | `email_campaigns`、`email_recipients` | `0034` | Email 行銷的信件（內容 `blocks`）與每位收件人的寄送狀態、點擊；後者也是寄送佇列 |
+| `account_tokens` | `0035` | 重設密碼與註冊驗證信的連結（只存雜湊值） |
+| `email_sender_codes` | `0035` | 分會設定寄件信箱用的驗證碼（只存雜湊值） |
 | `email_contacts`、`email_suppressions`、`club_email_settings` | `0034` | 來賓名單（標籤、來源、同意時間）、退訂名單、各分會寄件信箱 |
 | `badge_commands` | `0032` | 每次抽人亮燈：抽到誰、哪台名牌、狀態。`(activity_id, request_id)` 唯一，重送不會重抽 |
 | `club_memberships` | `0019` | 多分會會籍：`username`、`club_id`、`role`（`club_admin`／`club_member`，在該分會的角色）。主鍵 `(username, club_id)`，刪帳號或分會時一併刪除。`users.club_id`／`users.role` 是主要分會的鏡像 |

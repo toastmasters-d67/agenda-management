@@ -150,4 +150,16 @@ body {
   width: 100%; padding: 9px 11px; border: 1px solid #ccc; border-radius: 6px;
   font-size: 13px; background: #fff;
 }
+.login-link { color: #004165; font-size: 13px; font-weight: 600; background: none; border: 0; padding: 0; cursor: pointer; text-decoration: none; }
+.login-link:hover { text-decoration: underline; }
+.login-forgot { margin: 14px 0 0; }
+.login-methods { border: 0; padding: 0; margin: 0 0 14px; text-align: left; }
+.login-methods legend { font-size: 11px; color: #666; margin-bottom: 5px; padding: 0; }
+.login-methods label {
+  display: flex; gap: 9px; align-items: flex-start; padding: 9px 11px; margin-bottom: 6px;
+  border: 1px solid #ccc; border-radius: 6px; font-size: 13px; line-height: 1.5; color: #334155; cursor: pointer;
+}
+.login-methods label:has(input:checked) { border-color: #004165; background: #f0f7fa; }
+.login-methods input { margin-top: 3px; }
+.login-methods small { display: block; font-size: 11px; color: #64748b; }
 .login-readonly { font-size: 13px; color: #334155; padding: 2px 0; word-break: break-all; }

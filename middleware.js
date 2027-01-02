@@ -16,6 +16,9 @@ export async function middleware(request) {
     return NextResponse.next();
   }
 
+  // Opened from an email, by someone who cannot log in yet.
+  if (pathname === '/reset-password') return NextResponse.next();
+
   const token = request.cookies.get('auth_token')?.value;
   let validToken = false;
   if (token) {

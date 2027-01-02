@@ -105,6 +105,7 @@
 .email-templates .on { border-color: #772432; background: #fbf5f6; }
 .email-templates b { display: inline-block; min-width: 84px; font-size: 13px; color: #0f172a; }
 .email-settings { padding: 22px 24px; max-width: 620px; }
+.email-settings + .email-settings { margin-top: 16px; }
 .email-settings .modal-actions { align-items: center; }
 .email-count { font-size: 14px; margin-bottom: 4px; }
 .email-count b { font-size: 32px; color: #772432; }

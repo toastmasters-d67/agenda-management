@@ -1,7 +1,9 @@
+import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
 import time
 import uuid
 import bcrypt
@@ -13,7 +15,7 @@ import psycopg2.pool
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Depends, Query, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Depends, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
@@ -338,17 +340,20 @@ def _check_password(password: str, password_hash: str) -> bool:
 
 
 def make_token(username: str) -> str:
-    payload = {
-        "sub": username,
-        "exp": datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRE_HOURS),
-    }
+    now = datetime.now(timezone.utc)
+    payload = {"sub": username, "iat": now, "exp": now + timedelta(hours=JWT_EXPIRE_HOURS)}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
 def decode_token(token: str) -> str:
+    return _decode_login(token)[0]
+
+
+def _decode_login(token: str) -> tuple:
+    """(username, when it was issued)"""
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        return payload["sub"]
+        return payload["sub"], payload.get("iat", payload["exp"] - JWT_EXPIRE_HOURS * 3600)
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token 已過期，請重新登入")
     except jwt.InvalidTokenError:
@@ -447,17 +452,19 @@ def _sync_primary(cur, username: str):
 def get_current_user(request: Request,
                      credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
     """Decode the token; resolve the club this request acts in, and the role there."""
-    username = decode_token(credentials.credentials)
+    username, issued = _decode_login(credentials.credentials)
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT username, role, club_id, must_change_pw, status FROM users WHERE username = %s",
+                "SELECT username, role, club_id, must_change_pw, status, sessions_from FROM users WHERE username = %s",
                 (username,),
             )
             row = cur.fetchone()
             ms = _memberships(cur, username) if row else {}
     if not row:
         raise HTTPException(status_code=401, detail="使用者不存在")
+    if row[5] and issued < row[5].timestamp():
+        raise HTTPException(status_code=401, detail="密碼已重設，請重新登入")
     if row[4] == "pending":
         raise HTTPException(status_code=403, detail="帳號尚待審核，請聯絡管理員")
     role, club_id = _acting_as(row[1], row[2], ms, request.headers.get(ACTIVE_CLUB_HEADER))
@@ -595,6 +602,228 @@ def change_password(req: ChangePasswordRequest, user: dict = Depends(get_current
                 (new_hash, user["username"]),
             )
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ links by email: reset a password, confirm a sign-up
+# Both end on /reset-password, where whoever reads that mailbox chooses the
+# password. For a sign-up that is the point: someone who signs up with another
+# person's address never learns the password, so a careless click on the link
+# cannot hand them a working account.
+#
+# Sent from MAIL_SYSTEM_SENDER through the same Entra app as the clubs' email.
+ACCOUNT_LINK_TTL = {"reset": timedelta(hours=1), "verify": timedelta(hours=24)}
+ACCOUNT_MAILS_PER_ADDRESS = 5      # an hour
+ACCOUNT_MAILS_TOTAL = 200          # an hour, for each purpose
+_SIGNUP_USERNAME = re.compile(r"[\w.@-]{3,50}")
+
+
+def _signup_domain() -> str:
+    """Mailboxes here can confirm a sign-up themselves ('' turns that off)."""
+    return os.getenv("SIGNUP_EMAIL_DOMAIN", "toastmasters.org.tw").strip().lower().lstrip("@")
+
+
+def _account_sender() -> str:
+    """The mailbox account emails come from, or '' when this server cannot send them."""
+    sender = os.getenv("MAIL_SYSTEM_SENDER", "").strip().lower()
+    return sender if _mail_client and _mail_base() and _EMAIL_RE.match(sender) and not os.getenv("VERCEL") else ""
+
+
+def _account_token(cur, username: str, purpose: str, email: str) -> Optional[str]:
+    """A new link token, or None when enough has been sent for now."""
+    # One at a time, or simultaneous requests would all pass the count.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('account_tokens'))")
+    cur.execute("DELETE FROM account_tokens WHERE created_at < NOW() - INTERVAL '2 days'")
+    cur.execute("SELECT COUNT(*) FILTER (WHERE email=%s), COUNT(*),"
+                " COUNT(*) FILTER (WHERE email=%s AND created_at > NOW() - INTERVAL '1 minute')"
+                " FROM account_tokens WHERE purpose=%s AND created_at > NOW() - INTERVAL '1 hour'",
+                (email, email, purpose))
+    mine, everyone, just_now = cur.fetchone()
+    if just_now or mine >= ACCOUNT_MAILS_PER_ADDRESS or everyone >= ACCOUNT_MAILS_TOTAL:
+        return None
+    token = secrets.token_urlsafe(32)
+    cur.execute("INSERT INTO account_tokens (token_hash, username, purpose, email, expires_at)"
+                " VALUES (%s,%s,%s,%s,%s)",
+                (_account_hash(token), username, purpose, email,
+                 datetime.now(timezone.utc) + ACCOUNT_LINK_TTL[purpose]))
+    return token
+
+
+def _account_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _send_account_mail(username: str, purpose: str, email: str, token: str) -> None:
+    """Raises MailError. A link that never left does not count towards the limits."""
+    if purpose == "reset":
+        subject, label = "重設密碼", "設定新密碼"
+        lines = ["我們收到重設密碼的申請。請按下面的按鈕設定新密碼，連結一小時內有效，只能用一次。"]
+        ignore = "如果不是你申請的，不用理會這封信，密碼不會變更。"
+    else:
+        subject, label = "確認註冊分會管理平台", "確認信箱並設定密碼"
+        lines = ["有人用這個信箱申請分會管理平台的帳號。請按下面的按鈕確認並設定密碼，完成後就能登入。連結 24 小時內有效，只能用一次。"]
+        ignore = "如果不是你申請的，不用理會這封信，帳號不會啟用。"
+    # Chosen by whoever signed up, and this goes to a mailbox they may not own.
+    if _SIGNUP_USERNAME.fullmatch(username) and "." not in username and "@" not in username:
+        lines.append(f"帳號：{username}")
+    html_body, text = _mail.account_mail(subject, lines, label, f"{_mail_base()}/reset-password?token={token}", ignore)
+    try:
+        _mail_client.send(_account_sender(), _mail.build_mime(
+            _account_sender(), "分會管理平台", email, "", subject, html_body, text))
+    except _mail.MailError as e:
+        print(f"[account mail] {purpose}: {e.kind}: {e.message}")
+        if e.kind != "unknown":
+            with get_db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM account_tokens WHERE token_hash=%s", (_account_hash(token),))
+        raise
+
+
+@app.get("/api/auth/email/config")
+def account_email_config():
+    """What the login page can offer. Both need this server to be able to send."""
+    on = bool(_account_sender())
+    return {"reset": on, "signupDomain": _signup_domain() if on else ""}
+
+
+class ForgotPasswordRequest(BaseModel):
+    account: str          # username or email
+
+
+@app.post("/api/auth/forgot-password")
+def forgot_password(req: ForgotPasswordRequest, background: BackgroundTasks):
+    """Always the same answer, at the same speed: it must not tell who has an account."""
+    if not _account_sender():
+        raise HTTPException(status_code=503, detail="目前無法寄信，請聯絡分會管理員重設密碼")
+    background.add_task(_forgot_password, req.account.strip()[:254])
+    return {"ok": True}
+
+
+def _forgot_password(account: str) -> None:
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT username, lower(email) FROM users WHERE status='active' AND email IS NOT NULL"
+                        " AND (username=%s OR lower(email)=%s) ORDER BY username=%s DESC LIMIT 1",
+                        (account, account.lower(), account))
+            row = cur.fetchone()
+            token = _account_token(cur, row[0], "reset", row[1]) if row else None
+    if token:
+        try:
+            _send_account_mail(row[0], "reset", row[1], token)
+        except _mail.MailError:
+            pass          # logged
+
+
+class EmailRegisterRequest(BaseModel):
+    username: str
+    name_en: str
+    name_zh: str
+    club_id: int
+    email: str
+
+
+@app.post("/api/auth/register/email")
+def register_by_email(req: EmailRegisterRequest):
+    """
+    Sign up with a mailbox of our own domain: confirming it takes the place of
+    an admin's approval. Until then it is an ordinary pending account, which an
+    admin can still approve or reject. Sending it again mails a new link.
+    """
+    domain = _signup_domain()
+    if not _account_sender() or not domain:
+        raise HTTPException(status_code=503, detail="目前無法寄驗證信，請改用管理員審核")
+    username, name_en, name_zh = req.username.strip(), req.name_en.strip(), req.name_zh.strip()
+    if not _SIGNUP_USERNAME.fullmatch(username):
+        raise HTTPException(status_code=400, detail="帳號要 3 到 50 個字，只能用文字、數字和 . _ - @")
+    if not name_en or not name_zh:
+        raise HTTPException(status_code=400, detail="請輸入中英文姓名")
+    email = _normalize_email(req.email) or ""
+    local, _, host = email.rpartition("@")
+    # a+1@ and a+2@ are one mailbox: each would be another account.
+    if host != domain or not re.fullmatch(r"[a-z0-9._'-]+", local):
+        raise HTTPException(status_code=400, detail=f"請輸入 @{domain} 的信箱")
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                _check_register_club(cur, req.club_id)
+                cur.execute("SELECT 1 FROM users WHERE lower(email)=%s", (email,))
+                if cur.fetchone():
+                    raise HTTPException(status_code=400, detail="這個信箱已經有帳號，請直接登入或使用忘記密碼")
+                cur.execute("UPDATE users SET name_en=%s, name_zh=%s, club_id=%s WHERE username=%s"
+                            " AND status='pending' AND password_hash='' AND ms_sub IS NULL AND verify_email=%s",
+                            (name_en[:100], name_zh[:100], req.club_id, username, email))
+                if cur.rowcount:
+                    cur.execute("DELETE FROM club_memberships WHERE username=%s", (username,))
+                else:
+                    cur.execute("INSERT INTO users (username, password_hash, name_en, name_zh, role, club_id,"
+                                " status, verify_email) VALUES (%s,'',%s,%s,'club_member',%s,'pending',%s)",
+                                (username, name_en[:100], name_zh[:100], req.club_id, email))
+                _ensure_membership(cur, username)
+                token = _account_token(cur, username, "verify", email)
+                if not token:
+                    raise HTTPException(status_code=429, detail="驗證信寄得太頻繁，請過幾分鐘再試")
+    except psycopg2.errors.UniqueViolation:
+        raise HTTPException(status_code=400, detail="帳號已存在")
+    try:
+        _send_account_mail(username, "verify", email, token)
+    except _mail.MailError as e:
+        if e.kind != "unknown":
+            raise HTTPException(status_code=502, detail="驗證信沒有寄出，請稍後再試一次")
+    return {"ok": True, "email": email}
+
+
+class EmailLinkRequest(BaseModel):
+    token: str
+
+
+class EmailLinkPasswordRequest(EmailLinkRequest):
+    new_password: str
+
+
+def _account_link(cur, token: str) -> dict:
+    """What a link is for, while it is still good."""
+    cur.execute(
+        "SELECT t.username, t.purpose, t.email, u.name_zh, c.name FROM account_tokens t"
+        " JOIN users u ON u.username = t.username LEFT JOIN clubs c ON c.id = u.club_id"
+        " WHERE t.token_hash=%s AND t.expires_at > NOW() AND CASE t.purpose"
+        # The address on file may have changed since the link was sent.
+        "   WHEN 'reset' THEN u.status='active' AND lower(u.email)=t.email"
+        "   ELSE u.password_hash='' AND u.verify_email=t.email END FOR UPDATE OF t, u",
+        (_account_hash(token),))
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=400, detail="連結已失效或已經用過，請重新申請")
+    return dict(zip(("username", "purpose", "email", "nameZh", "clubName"), row))
+
+
+@app.post("/api/auth/email-link")
+def account_link_info(req: EmailLinkRequest):
+    """Looks only: mail scanners open links, and that must not use them up."""
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            return _account_link(cur, req.token)
+
+
+@app.post("/api/auth/email-link/complete")
+def account_link_complete(req: EmailLinkPasswordRequest):
+    if len(req.new_password) < 6:
+        raise HTTPException(status_code=400, detail="新密碼至少需要 6 個字元")
+    if len(req.new_password.encode()) > 72:
+        raise HTTPException(status_code=400, detail="密碼太長")
+    new_hash = bcrypt.hashpw(req.new_password.encode(), bcrypt.gensalt()).decode()
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                link = _account_link(cur, req.token)
+                username = link["username"]
+                cur.execute("UPDATE users SET password_hash=%s, must_change_pw=false,"
+                            " sessions_from=date_trunc('second', NOW()) WHERE username=%s", (new_hash, username))
+                if link["purpose"] == "verify":
+                    cur.execute("UPDATE users SET status='active', email=%s, verify_email=NULL WHERE username=%s",
+                                (link["email"], username))
+                cur.execute("DELETE FROM account_tokens WHERE username=%s", (username,))
+    except psycopg2.errors.UniqueViolation:
+        raise HTTPException(status_code=409, detail="這個信箱已經有另一個帳號，請用那個帳號登入")
+    return {"ok": True, "username": username, "purpose": link["purpose"]}
 
 
 # ------------------------------------------------------------------ sign in with Microsoft
@@ -1502,7 +1731,7 @@ def list_users(
     if scope is None and user["role"] != "system_admin":
         return []
     cols = ("u.username, u.name_en, u.name_zh, u.role, u.club_id, u.level,"
-            " u.created_at, u.status, u.email, u.ms_sub IS NOT NULL")
+            " u.created_at, u.status, u.email, u.ms_sub IS NOT NULL, u.verify_email")
     with get_db() as conn:
         with conn.cursor() as cur:
             if scope is not None:
@@ -1532,7 +1761,7 @@ def list_users(
             "nameEn":    r[1],
             "nameZh":    r[2],
             # A system admin is one everywhere; anyone else: their role here.
-            "role":      "system_admin" if r[3] == "system_admin" else (r[10] or r[3]),
+            "role":      "system_admin" if r[3] == "system_admin" else (r[11] or r[3]),
             "clubId":    cid,
             "clubName":  names.get(cid, "") if cid is not None else "",
             "level":     r[5],
@@ -1540,6 +1769,8 @@ def list_users(
             "status":    r[7],
             "email":     r[8] or "",
             "microsoftLinked": r[9],
+            # Signed up by email and has not opened the link yet.
+            "verifyEmail": (r[10] or "") if r[7] == "pending" else "",
             "memberships": by_user.get(r[0], []),
         }
     return [row_out(r) for r in rows]
@@ -1593,6 +1824,12 @@ def _update_user(username: str, req: UserUpdateRequest, user: dict):
                 target = cur.fetchone()
                 if target is None:
                     raise HTTPException(status_code=404, detail="找不到此用戶或無權限修改")
+                if set_email and username != user["username"] and _manages_something(cur, username):
+                    # Password resets go to this address: changing another
+                    # admin's would be a way into their account.
+                    cur.execute("SELECT lower(email) FROM users WHERE username=%s", (username,))
+                    if cur.fetchone()[0] != email:
+                        raise HTTPException(status_code=403, detail="其他管理員的 Email 要由本人或系統管理員修改")
                 cur.execute(
                     "UPDATE users SET name_en=%s, name_zh=%s, level=%s,"
                     " email=CASE WHEN %s THEN %s ELSE email END WHERE username=%s",
@@ -6570,7 +6807,7 @@ def _email_club(user: dict, club_id: Optional[int]) -> int:
 
 
 class EmailSettingsRequest(BaseModel):
-    sender_email: Optional[str] = None       # system admins only
+    sender_email: Optional[str] = None       # system admins only; a club proves its own with a code
     sender_name:  Optional[str] = Field(None, max_length=100)
     reply_to:     Optional[str] = None
     footer:       Optional[str] = Field(None, max_length=500)
@@ -6676,7 +6913,111 @@ def get_email_settings(club_id: Optional[int] = Query(None), user: dict = Depend
             cur.execute("SELECT email FROM users WHERE username=%s", (user["username"],))
             out["myEmail"] = (cur.fetchone() or [None])[0] or ""
     return {**out, "senderDomain": _mail_sender_domain(), "unavailable": _mail_unavailable(),
-            "canSetSender": user["role"] == "system_admin"}
+            "canSetSender": user["role"] == "system_admin",
+            "canVerifySender": bool(_account_sender() and _mail_sender_domain())}
+
+
+SENDER_CODE_TRIES = 5
+SENDER_CODES_PER_HOUR = 5        # for a club, and for a mailbox
+
+
+class SenderRequest(BaseModel):
+    email: str
+
+
+class SenderCodeRequest(BaseModel):
+    code: str
+
+
+def _check_sender(email: str) -> None:
+    domain = _mail_sender_domain()
+    if email and domain and not email.endswith("@" + domain):
+        raise HTTPException(status_code=400, detail=f"寄件信箱要是 @{domain} 的地址")
+    if email and email == _account_sender():
+        raise HTTPException(status_code=400, detail="這是系統用的信箱，不能給分會使用")
+
+
+def _sender_code_hash(club_id: int, email: str, code: str) -> str:
+    # Keyed: six digits alone are quickly guessed from a plain hash.
+    return hmac.new(JWT_SECRET.encode(), f"sender:{club_id}:{email}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+@app.post("/api/email-settings/sender")
+def request_sender_code(req: SenderRequest, club_id: Optional[int] = Query(None),
+                        user: dict = Depends(require_club_admin_or_above)):
+    """
+    A club picks the mailbox it sends from: a code goes there, and entering it
+    shows the club reads that mailbox — so it cannot write as another club.
+    """
+    cid = _email_club(user, club_id)
+    if not _account_sender() or not _mail_sender_domain():
+        raise HTTPException(status_code=503, detail="目前無法寄驗證碼，請聯絡系統管理員設定寄件信箱")
+    email = _normalize_email(req.email)
+    if not email:
+        raise HTTPException(status_code=400, detail="請輸入信箱")
+    _check_sender(email)
+    code = f"{secrets.randbelow(10 ** 6):06d}"
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM club_email_settings WHERE sender_email=%s AND club_id<>%s", (email, cid))
+            if cur.fetchone():
+                raise HTTPException(status_code=400, detail="這個寄件信箱已經給另一個分會使用")
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('email_sender_codes'))")
+            cur.execute("DELETE FROM email_sender_codes WHERE created_at < NOW() - INTERVAL '2 days'")
+            cur.execute("SELECT COUNT(*) FILTER (WHERE club_id=%s), COUNT(*) FILTER (WHERE email=%s),"
+                        " COUNT(*) FILTER (WHERE club_id=%s AND created_at > NOW() - INTERVAL '1 minute')"
+                        " FROM email_sender_codes WHERE created_at > NOW() - INTERVAL '1 hour'", (cid, email, cid))
+            by_club, by_email, just_now = cur.fetchone()
+            if just_now or max(by_club, by_email) >= SENDER_CODES_PER_HOUR:
+                raise HTTPException(status_code=429, detail="驗證碼寄得太頻繁，請過幾分鐘再試")
+            cur.execute("INSERT INTO email_sender_codes (club_id, email, code_hash) VALUES (%s,%s,%s) RETURNING id",
+                        (cid, email, _sender_code_hash(cid, email, code)))
+            row_id = cur.fetchone()[0]
+            club = _email_settings(cur, cid)["clubName"]
+    html_body, text = _mail.account_mail(
+        "寄件信箱驗證碼", [f"「{club}」想用這個信箱寄 Email 給會員與來賓。請在「寄件設定」輸入這組驗證碼，15 分鐘內有效。"],
+        code, "", "如果不是你們分會申請的，請不要把驗證碼告訴任何人，也不用理會這封信。")
+    try:
+        _mail_client.send(_account_sender(), _mail.build_mime(
+            _account_sender(), "分會管理平台", email, "", "寄件信箱驗證碼", html_body, text))
+    except _mail.MailError as e:
+        print(f"[sender code] {e.kind}: {e.message}")
+        if e.kind != "unknown":
+            with get_db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM email_sender_codes WHERE id=%s", (row_id,))
+            raise HTTPException(status_code=502, detail="驗證碼沒有寄出，請稍後再試一次")
+    return {"ok": True, "email": email}
+
+
+@app.post("/api/email-settings/sender/confirm")
+def confirm_sender_code(req: SenderCodeRequest, club_id: Optional[int] = Query(None),
+                        user: dict = Depends(require_club_admin_or_above)):
+    cid = _email_club(user, club_id)
+    problem = None
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, email, code_hash, attempts, created_at > NOW() - INTERVAL '15 minutes'"
+                            " FROM email_sender_codes WHERE club_id=%s ORDER BY id DESC LIMIT 1 FOR UPDATE", (cid,))
+                row = cur.fetchone()
+                if not row or not row[4] or row[3] >= SENDER_CODE_TRIES:
+                    problem = "驗證碼已失效，請重新寄送"
+                elif not hmac.compare_digest(row[2], _sender_code_hash(cid, row[1], req.code.strip())):
+                    # Raised after the commit, or the try would not be counted.
+                    cur.execute("UPDATE email_sender_codes SET attempts=attempts+1 WHERE id=%s", (row[0],))
+                    problem = "驗證碼不正確"
+                else:
+                    _check_sender(row[1])
+                    cur.execute("INSERT INTO club_email_settings (club_id, sender_email) VALUES (%s,%s)"
+                                " ON CONFLICT (club_id) DO UPDATE SET sender_email=EXCLUDED.sender_email,"
+                                " updated_at=NOW()", (cid, row[1]))
+                    cur.execute("UPDATE email_sender_codes SET attempts=%s WHERE id=%s", (SENDER_CODE_TRIES, row[0]))
+    except psycopg2.errors.UniqueViolation:
+        problem = "這個寄件信箱已經給另一個分會使用"
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    return {"ok": True, "senderEmail": row[1]}
 
 
 @app.put("/api/email-settings")
@@ -6692,11 +7033,9 @@ def update_email_settings(req: EmailSettingsRequest, club_id: Optional[int] = Qu
                 # The app may send as any mailbox it was granted: a club picking
                 # its own address could write as another club.
                 if user["role"] != "system_admin":
-                    raise HTTPException(status_code=403, detail="寄件信箱要由系統管理員設定")
+                    raise HTTPException(status_code=403, detail="請在網站的「寄件設定」用驗證碼設定寄件信箱，或請系統管理員設定")
                 sender = _normalize_email(req.sender_email) or ""
-                domain = _mail_sender_domain()
-                if sender and domain and not sender.endswith("@" + domain):
-                    raise HTTPException(status_code=400, detail=f"寄件信箱要是 @{domain} 的地址")
+                _check_sender(sender)
             pick = lambda k, old: (getattr(req, k) or "").strip() if k in sent else old
             reply = (_normalize_email(req.reply_to) or "") if "reply_to" in sent else now["replyTo"]
             try:
@@ -7050,7 +7389,7 @@ def _email_preflight(cur, mail: dict) -> dict:
     if _mail_unavailable():
         problems.append(_mail_unavailable())
     if not settings["senderEmail"]:
-        problems.append("這個分會還沒有設定寄件信箱，請聯絡系統管理員")
+        problems.append("這個分會還沒有設定寄件信箱，請到「寄件設定」設定")
     if not people:
         problems.append("沒有收件人：請選擇對象，並確認他們有填 Email")
     if len(people) > MAIL_MAX_RECIPIENTS:
@@ -7091,7 +7430,7 @@ def send_test_email(email_id: int, req: EmailTestRequest, user: dict = Depends(r
                         (to, user["username"], to, user["username"], mail["clubId"]))
             person = cur.fetchone()
     if not settings["senderEmail"]:
-        raise HTTPException(status_code=400, detail="這個分會還沒有設定寄件信箱，請聯絡系統管理員")
+        raise HTTPException(status_code=400, detail="這個分會還沒有設定寄件信箱，請到「寄件設定」設定")
     if not person:
         raise HTTPException(status_code=400, detail="測試信只能寄給自己或本分會的會員" if to
                             else "你的帳號還沒有填 Email，請先到「會員管理」補上")
@@ -12036,7 +12375,7 @@ MCP_TOOLS += [
               ["contacts", "consent"]),
     _tool_def("delete_email_contact", "email:write", "刪除來賓", "從來賓名單刪除一位；退訂紀錄會保留。限分會管理員以上。",
               {"contact_id": _P_INT}, ["contact_id"], destructive=True),
-    _tool_def("email_settings", "email:write", "Email 寄件設定", "查看寄件設定；有給欄位就修改。寄件信箱限系統管理員設定，其他限分會管理員以上。",
+    _tool_def("email_settings", "email:write", "Email 寄件設定", "查看寄件設定；有給欄位就修改。寄件信箱在這裡只有系統管理員能改（分會管理員請到網站的寄件設定用驗證碼設定），其他限分會管理員以上。",
               {"club_id": _P_CLUB, "sender_email": _P_STR, "sender_name": _P_STR,
                "reply_to": {"type": "string", "description": "收件人回信會寄到這裡；空字串就是寄件信箱"},
                "footer": {"type": "string", "description": "信件頁尾，例如地址與聯絡方式"}}),

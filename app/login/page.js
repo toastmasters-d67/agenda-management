@@ -67,17 +67,17 @@ function approverFor(clubVal) {
 
 // The club is optional: a fresh deployment has no clubs yet, and a request
 // without one goes to the system admins, who place it on approval.
-function ClubSelect({ selectRef, clubs, style }) {
+function ClubSelect({ selectRef, clubs, style, required = false }) {
   return (
     <div className="login-field">
-      <label>所屬分會（選填）</label>
+      <label>{required ? '所屬分會' : '所屬分會（選填）'}</label>
       <SearchableSelect selectRef={selectRef} style={{ display: 'block', ...style }}
                         placeholder="輸入分會名稱搜尋…" emptyText="找不到符合的分會">
-        <option value="">— 不確定／清單中沒有 —</option>
+        <option value="">{required ? '— 請選擇 —' : '— 不確定／清單中沒有 —'}</option>
         {clubs.map((c) => (<option key={c.id} value={c.id}>{c.name}</option>))}
       </SearchableSelect>
       <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4, lineHeight: 1.5 }}>
-        {clubs.length
+        {required ? '驗證後會直接以一般會員加入這個分會。' : clubs.length
           ? '未選擇分會時，由系統管理員審核並為你分派分會與角色。'
           : '目前系統尚未建立分會，申請會由系統管理員審核並分派。'}
       </div>
@@ -101,6 +101,13 @@ export default function LoginPage() {
   const registerClubRef = useRef(null);
   const registerPasswordRef = useRef(null);
   const clubsLoadedRef = useRef(false);
+
+  // What needs this server to be able to send email: { reset, signupDomain }
+  const [mail, setMail] = useState({ reset: false, signupDomain: '' });
+  const [forgot, setForgot] = useState(null);          // null | 'ask' | 'sent'
+  const forgotRef = useRef(null);
+  const [method, setMethod] = useState('admin');       // 'admin' | 'email'
+  const registerEmailRef = useRef(null);
 
   const [clubs, setClubs] = useState([]);
   const [msEnabled, setMsEnabled] = useState(false);
@@ -132,6 +139,7 @@ export default function LoginPage() {
       const qs = params.toString();
       window.history.replaceState(null, '', withBase(`/login${qs ? `?${qs}` : ''}`));
     }
+    apiJson('/auth/email/config').then(setMail).catch(() => {});
     apiJson('/auth/microsoft/config').then((d) => setMsEnabled(!!d.enabled)).catch(() => {});
   }, []);
 
@@ -160,7 +168,37 @@ export default function LoginPage() {
     setTab(next);
     setLoginError('');
     setRegisterError('');
+    setForgot(null);
     if (next === 'register') loadRegisterClubs();
+  }
+
+  async function doForgot(e) {
+    e.preventDefault();
+    const account = forgotRef.current.value.trim();
+    setLoginError('');
+    if (!account) { setLoginError('請輸入帳號或 Email'); return; }
+    setLoginBusy(true);
+    try {
+      await apiJson('/auth/forgot-password', { method: 'POST', body: { account } });
+      setForgot('sent');
+    } catch (err) {
+      setLoginError(err.message || '無法連線到伺服器');
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function sendVerification(body) {
+    setRegisterError('');
+    setRegisterBusy(true);
+    try {
+      await apiJson('/auth/register/email', { method: 'POST', body });
+      setRegisteredUsername({ username: body.username, email: body.email, body, sent: (registered?.sent || 0) + 1 });
+    } catch (e) {
+      setRegisterError(e.message || '無法連線到伺服器');
+    } finally {
+      setRegisterBusy(false);
+    }
   }
 
   async function loadRegisterClubs() {
@@ -199,12 +237,23 @@ export default function LoginPage() {
     const name_en = registerNameEnRef.current.value.trim();
     const name_zh = registerNameZhRef.current.value.trim();
     const clubVal = registerClubRef.current.value;
-    const password = registerPasswordRef.current.value;
+    const byEmail = method === 'email';
+    const password = byEmail ? '' : registerPasswordRef.current.value;
     setRegisterError('');
-    if (!username || !password) { setRegisterError('請填寫帳號和密碼'); return; }
+    if (!username) { setRegisterError('請填寫帳號'); return; }
+    if (!byEmail && !password) { setRegisterError('請填寫密碼'); return; }
     if (!name_en) { setRegisterError('請輸入英文姓名'); return; }
     if (!name_zh) { setRegisterError('請輸入中文姓名'); return; }
     const club_id = clubVal ? parseInt(clubVal) : null;
+    if (byEmail) {
+      // Accept the whole address or only the part before the @.
+      const typed = registerEmailRef.current.value.trim().toLowerCase();
+      if (!typed) { setRegisterError('請填寫信箱'); return; }
+      if (!club_id) { setRegisterError('請選擇所屬分會'); return; }
+      const email = typed.includes('@') ? typed : `${typed}@${mail.signupDomain}`;
+      await sendVerification({ username, name_en, name_zh, club_id, email });
+      return;
+    }
     setRegisterBusy(true);
     try {
       await apiJson('/auth/register', { method: 'POST', body: { username, password, name_en, name_zh, club_id } });
@@ -272,7 +321,32 @@ export default function LoginPage() {
         <button className={`login-tab ${tab === 'register' ? 'active' : ''}`} onClick={() => switchTab('register')}>註冊</button>
       </div>
 
-      {tab === 'login' && (
+      {tab === 'login' && forgot && (
+        forgot === 'sent' ? (<>
+          <div className="login-notice info" role="status">
+            如果這個帳號有登記 Email，重設密碼的信已經寄出，連結一小時內有效。<br />
+            幾分鐘後還是沒收到，請先看垃圾信件匣；帳號可能沒有登記 Email，請聯絡分會管理員。
+          </div>
+          <button type="button" className="login-link" onClick={() => setForgot(null)}>返回登入</button>
+        </>) : mail.reset ? (
+          <form onSubmit={doForgot}>
+            <div className="login-field">
+              <label htmlFor="forgotAccount">帳號或 Email</label>
+              <input id="forgotAccount" type="text" ref={forgotRef} defaultValue={loginUsernameRef.current?.value || ''} autoFocus />
+            </div>
+            <div className="login-error" role="alert">{loginError}</div>
+            <button className="btn-login-submit" disabled={loginBusy}>
+              {loginBusy ? (<><span className="spinner" />處理中...</>) : '寄送重設密碼信'}
+            </button>
+            <p className="login-forgot"><button type="button" className="login-link" onClick={() => { setForgot(null); setLoginError(''); }}>返回登入</button></p>
+          </form>
+        ) : (<>
+          <div className="login-notice info">目前無法用 Email 重設密碼，請聯絡分會管理員替你重設。</div>
+          <button type="button" className="login-link" onClick={() => setForgot(null)}>返回登入</button>
+        </>)
+      )}
+
+      {tab === 'login' && !forgot && (
         <div id="loginForm">
           <div className="login-field">
             <label>帳號</label>
@@ -296,6 +370,7 @@ export default function LoginPage() {
           <button className="btn-login-submit" disabled={loginBusy} onClick={doLogin}>
             {loginBusy ? (<><span className="spinner" />處理中...</>) : '登入'}
           </button>
+          <p className="login-forgot"><button type="button" className="login-link" onClick={() => { setForgot('ask'); setLoginError(''); }}>忘記密碼？</button></p>
           {msEnabled && (
             <>
               <div className="login-divider">或</div>
@@ -307,7 +382,20 @@ export default function LoginPage() {
 
       {tab === 'register' && (
         <div id="registerForm">
-          {registered ? (
+          {registered?.email ? (
+            <div style={{ padding: '8px 0' }}>
+              <div style={{ fontWeight: 700, fontSize: 15, color: '#0f172a', marginBottom: 8 }}>請到信箱完成驗證</div>
+              <div style={{ fontSize: 13, color: '#64748b', lineHeight: 1.7, marginBottom: 14, wordBreak: 'break-word' }} role="status">
+                {registered.sent > 1 ? '已重新寄出驗證信到 ' : '驗證信已寄到 '}<strong>{registered.email}</strong>。
+                打開信中的連結並設定密碼，就能用帳號 <strong>{registered.username}</strong> 登入，不需要等管理員審核。連結 24 小時內有效。
+              </div>
+              <div className="login-error" role="alert">{registerError}</div>
+              <button type="button" className="login-link" disabled={registerBusy} onClick={() => sendVerification(registered.body)}>
+                {registerBusy ? '寄送中…' : '沒收到？重新寄送'}
+              </button>
+              <p className="login-forgot"><button type="button" className="login-link" onClick={() => switchTab('login')}>返回登入</button></p>
+            </div>
+          ) : registered ? (
             <div style={{ textAlign: 'center', padding: '16px 0 8px' }}>
               <div style={{ fontSize: 36, marginBottom: 14 }}>✅</div>
               <div style={{ fontWeight: 700, fontSize: 15, color: '#0f172a', marginBottom: 8 }}>申請已提交！</div>
@@ -321,6 +409,21 @@ export default function LoginPage() {
             </div>
           ) : (
             <div id="registerFields">
+              {mail.signupDomain && (
+                <fieldset className="login-methods">
+                  <legend>審核方式</legend>
+                  <label><input type="radio" name="method" checked={method === 'admin'} onChange={() => setMethod('admin')} />
+                    <span>管理員審核<small>送出後等管理員批准</small></span></label>
+                  <label><input type="radio" name="method" checked={method === 'email'} onChange={() => setMethod('email')} />
+                    <span>信箱驗證<small>有 @{mail.signupDomain} 信箱的人，收信確認後即可登入</small></span></label>
+                </fieldset>
+              )}
+              {method === 'email' && (
+                <div className="login-field">
+                  <label htmlFor="regEmail">{mail.signupDomain} 信箱</label>
+                  <input id="regEmail" type="email" ref={registerEmailRef} placeholder={`name@${mail.signupDomain}`} />
+                </div>
+              )}
               <div className="login-field">
                 <label>帳號（至少 3 字元）</label>
                 <input
@@ -350,10 +453,11 @@ export default function LoginPage() {
               </div>
               <ClubSelect
                 selectRef={registerClubRef}
+                required={method === 'email'}
                 clubs={clubs}
                 style={{ width: '100%', padding: '9px 11px', border: '1px solid #ccc', borderRadius: 6, fontSize: 13, background: '#fff' }}
               />
-              <div className="login-field">
+              {method === 'admin' && <div className="login-field">
                 <label>密碼（至少 6 字元）</label>
                 <input
                   type="password"
@@ -361,10 +465,10 @@ export default function LoginPage() {
                   placeholder="請輸入密碼"
                   onKeyDown={(e) => { if (e.key === 'Enter') doRegister(); }}
                 />
-              </div>
+              </div>}
               <div className="login-error">{registerError}</div>
               <button className="btn-login-submit" disabled={registerBusy} onClick={doRegister}>
-                {registerBusy ? (<><span className="spinner" />處理中...</>) : '提交申請'}
+                {registerBusy ? (<><span className="spinner" />處理中...</>) : method === 'email' ? '寄送驗證信' : '提交申請'}
               </button>
               {msEnabled && (
                 <>

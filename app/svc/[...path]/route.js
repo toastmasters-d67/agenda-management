@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { backendUrl } from '../_backend';
+import { COOKIE_PATH } from '@/lib/basePath';
 
 // Generic authenticated proxy: browser calls /svc/<path>, we read the
 // httpOnly auth_token cookie server-side, attach it as a Bearer header,
@@ -28,13 +29,20 @@ async function proxy(request, { params }) {
   });
 
   const buffer = await res.arrayBuffer();
-  return new NextResponse(buffer, {
+  const response = new NextResponse(buffer, {
     status: res.status,
     headers: {
       'content-type': res.headers.get('content-type') || 'application/octet-stream',
       'cache-control': res.headers.get('cache-control') || 'no-store',
     },
   });
+  // A login the API no longer accepts (password reset elsewhere, account gone)
+  // still looks valid to the middleware, which would bounce /login to /home
+  // and back for ever.
+  if (token && res.status === 401 && path.join('/') === 'auth/verify') {
+    response.cookies.set('auth_token', '', { path: COOKIE_PATH, maxAge: 0 });
+  }
+  return response;
 }
 
 export const GET = proxy;
