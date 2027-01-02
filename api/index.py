@@ -1463,8 +1463,17 @@ def update_club(club_id: int, req: ClubRequest, user: dict = Depends(require_clu
     try:
         with get_db() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT settings FROM clubs WHERE id=%s FOR UPDATE", (club_id,))
-                before = parse_jsonb((cur.fetchone() or [None])[0])
+                cur.execute("SELECT settings, name, name_zh, name_en FROM clubs WHERE id=%s FOR UPDATE", (club_id,))
+                was = cur.fetchone() or [None] * 4
+                before = parse_jsonb(was[0])
+                # A club's emails carry its name, so it cannot take another's.
+                had = {(n or "").strip().lower() for n in was[1:]}
+                new = {(n or "").strip().lower() for n in (req.name, req.name_zh, req.name_en)} - had - {""}
+                cur.execute("SELECT 1 FROM clubs WHERE id<>%s AND (lower(trim(name)) = ANY(%s)"
+                            " OR lower(trim(name_zh)) = ANY(%s) OR lower(trim(name_en)) = ANY(%s)) LIMIT 1",
+                            (club_id, list(new), list(new), list(new)))
+                if cur.fetchone():
+                    raise HTTPException(status_code=400, detail="分會名稱已存在")
                 # This is a full replace from a page that may have been open a
                 # while; the agenda templates have their own endpoint below, so
                 # whatever this request carries for them is ignored.
@@ -6808,7 +6817,6 @@ def _email_club(user: dict, club_id: Optional[int]) -> int:
 
 class EmailSettingsRequest(BaseModel):
     sender_email: Optional[str] = None       # system admins only; a club proves its own with a code
-    sender_name:  Optional[str] = Field(None, max_length=100)
     reply_to:     Optional[str] = None
     footer:       Optional[str] = Field(None, max_length=500)
 
@@ -6866,14 +6874,20 @@ class ContactsRequest(BaseModel):
 
 # ------------------------------------------------------------------ settings
 def _email_settings(cur, club_id: int) -> dict:
-    cur.execute("SELECT c.name, c.name_zh, c.logo_url, s.sender_email, s.sender_name, s.reply_to, s.footer"
+    cur.execute("SELECT c.name, c.name_zh, c.logo_url, s.sender_email, s.reply_to, s.footer"
                 " FROM clubs c LEFT JOIN club_email_settings s ON s.club_id = c.id WHERE c.id=%s", (club_id,))
     r = cur.fetchone()
     if r is None:
         raise HTTPException(status_code=404, detail="找不到這個分會")
     name = r[1] or r[0]
     return {"clubId": club_id, "clubName": name, "logo": r[2] or "", "senderEmail": r[3] or "",
-            "senderName": r[4] or "", "replyTo": r[5] or "", "footer": r[6] or ""}
+            "replyTo": r[4] or "", "footer": r[5] or ""}
+
+
+def _require_sender(cur, club_id: int) -> None:
+    """A club without a mailbox of its own does not get to use this feature."""
+    if not _email_settings(cur, club_id)["senderEmail"]:
+        raise HTTPException(status_code=403, detail="這個分會還沒有設定寄件信箱，設定後才能使用 Email 功能")
 
 
 def _email_brand(s: dict) -> dict:
@@ -7040,11 +7054,11 @@ def update_email_settings(req: EmailSettingsRequest, club_id: Optional[int] = Qu
             reply = (_normalize_email(req.reply_to) or "") if "reply_to" in sent else now["replyTo"]
             try:
                 cur.execute(
-                    "INSERT INTO club_email_settings (club_id, sender_email, sender_name, reply_to, footer)"
-                    " VALUES (%s,%s,%s,%s,%s) ON CONFLICT (club_id) DO UPDATE SET sender_email=EXCLUDED.sender_email,"
-                    " sender_name=EXCLUDED.sender_name, reply_to=EXCLUDED.reply_to, footer=EXCLUDED.footer,"
+                    "INSERT INTO club_email_settings (club_id, sender_email, reply_to, footer)"
+                    " VALUES (%s,%s,%s,%s) ON CONFLICT (club_id) DO UPDATE SET sender_email=EXCLUDED.sender_email,"
+                    " reply_to=EXCLUDED.reply_to, footer=EXCLUDED.footer,"
                     " updated_at=NOW()",
-                    (cid, sender, pick("sender_name", now["senderName"]), reply, pick("footer", now["footer"])))
+                    (cid, sender, reply, pick("footer", now["footer"])))
             except psycopg2.errors.UniqueViolation:
                 raise HTTPException(status_code=400, detail="這個寄件信箱已經給另一個分會使用")
     return {"ok": True}
@@ -7097,6 +7111,7 @@ def save_email_contacts(req: ContactsRequest, user: dict = Depends(require_club_
             bad.append(c.email.strip()[:100] or "（空白）")
     with get_db() as conn:
         with conn.cursor() as cur:
+            _require_sender(cur, cid)
             added = 0
             for email, c in rows.items():
                 tags = None if c.tags is None else json.dumps(_clean_tags(c.tags), ensure_ascii=False)
@@ -7293,6 +7308,7 @@ def create_email(req: EmailCreateRequest, user: dict = Depends(require_club_admi
     cid = _email_club(user, req.club_id)
     with get_db() as conn:
         with conn.cursor() as cur:
+            _require_sender(cur, cid)
             s = _email_starter(cur, req, cid, user)
             cur.execute(
                 "INSERT INTO email_campaigns (club_id, agenda_id, subject, preheader, blocks, design, audience, created_by)"
@@ -7339,6 +7355,7 @@ def update_email(email_id: int, req: EmailUpdateRequest, user: dict = Depends(re
     with get_db() as conn:
         with conn.cursor() as cur:
             now = _load_email(cur, email_id, user, lock=True)
+            _require_sender(cur, now["clubId"])
             if now["status"] != "draft":
                 raise HTTPException(status_code=409, detail="這封信已經寄出或排程，不能修改。可以複製一份再改")
             if "agenda_id" in sent and req.agenda_id is not None:
@@ -7376,7 +7393,8 @@ def _email_message(mail: dict, settings: dict, email: str, name: str, token: str
     track = None if test else (lambda n: f"{_mail_base()}/api/email/c/{token}/{n}")
     body, text = _mail.render(mail["subject"], mail["preheader"], mail["blocks"], mail["design"],
                               _email_brand(settings), name, unsubscribe, track, _email_image_size)
-    return _mail.build_mime(settings["senderEmail"], settings["senderName"] or settings["clubName"], email, name,
+    # Always the club's own name: a free one could be another club's.
+    return _mail.build_mime(settings["senderEmail"], settings["clubName"], email, name,
                             ("[測試] " if test else "") + _mail.fill_name(mail["subject"], name), body, text,
                             settings["replyTo"], "" if test else unsubscribe)
 
@@ -7402,7 +7420,7 @@ def _email_preflight(cur, mail: dict) -> dict:
     confirm = hashlib.sha256(json.dumps([mail["id"], mail["subject"], mail["preheader"], mail["blocks"], mail["design"],
                                          settings, sorted(people)], sort_keys=True).encode()).hexdigest()[:16]
     return {"count": len(people), "recipients": [{"email": e, "name": n} for e, n in people],
-            "sender": settings["senderEmail"], "senderName": settings["senderName"] or settings["clubName"],
+            "sender": settings["senderEmail"], "senderName": settings["clubName"],
             "minutes": max(1, round(len(people) * MAIL_GAP_SECONDS / 60)), "problems": problems, "confirm": confirm}
 
 
@@ -12376,7 +12394,7 @@ MCP_TOOLS += [
     _tool_def("delete_email_contact", "email:write", "刪除來賓", "從來賓名單刪除一位；退訂紀錄會保留。限分會管理員以上。",
               {"contact_id": _P_INT}, ["contact_id"], destructive=True),
     _tool_def("email_settings", "email:write", "Email 寄件設定", "查看寄件設定；有給欄位就修改。寄件信箱在這裡只有系統管理員能改（分會管理員請到網站的寄件設定用驗證碼設定），其他限分會管理員以上。",
-              {"club_id": _P_CLUB, "sender_email": _P_STR, "sender_name": _P_STR,
+              {"club_id": _P_CLUB, "sender_email": _P_STR,
                "reply_to": {"type": "string", "description": "收件人回信會寄到這裡；空字串就是寄件信箱"},
                "footer": {"type": "string", "description": "信件頁尾，例如地址與聯絡方式"}}),
 ]

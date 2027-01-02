@@ -51,21 +51,38 @@ export default function EmailPage() {
           {openId ? <Mail key={openId} id={openId} clubId={clubId} guard={editor} onBack={() => open(null)} onOpen={open} />
             : user && !clubId ? <div className="table-card"><div className="table-empty">先選一個分會，就能看到它的信件與名單。</div></div>
             : clubId && (
-              <>
+              <ClubGate key={clubId} clubId={clubId}>
                 <div className="email-tabs" role="tablist">
                   {TABS.map(([key, label]) => (
                     <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'on' : ''} onClick={() => setTab(key)}>{label}</button>
                   ))}
                 </div>
-                {tab === 'mails' && <MailList key={clubId} clubId={clubId} onOpen={open} onSettings={() => setTab('settings')} />}
+                {tab === 'mails' && <MailList key={clubId} clubId={clubId} onOpen={open} />}
                 {tab === 'contacts' && <Contacts key={clubId} clubId={clubId} />}
                 {tab === 'settings' && <Settings key={clubId} clubId={clubId} />}
-              </>
+              </ClubGate>
             )}
         </div>
       </div>
     </>
   );
+}
+
+// Only a club with a mailbox of its own uses this; until then there is just
+// the form that sets one.
+function ClubGate({ clubId, children }) {
+  const [sender, setSender] = useState(null);      // null: not known yet
+  const [error, setError] = useState('');
+  useEffect(() => {
+    apiJson(`/email-settings?club_id=${clubId}`).then((s) => setSender(s.senderEmail), (e) => setError(e.message));
+  }, [clubId]);
+  if (sender) return children;
+  if (error) return <div className="table-empty" role="alert">{error}</div>;
+  if (sender === null) return <div className="loading-spinner"><div className="spinner" /></div>;
+  return (<>
+    <div className="email-notice">這個分會還沒有設定寄件信箱。Email 功能只提供給有自己信箱的分會，設定好就能開始使用。</div>
+    <Settings clubId={clubId} onSender={setSender} />
+  </>);
 }
 
 // One email: the editor while it is a draft, how the sending went after that.
@@ -79,7 +96,7 @@ function Mail({ id, clubId, guard, onBack, onOpen }) {
   return <View mail={mail} clubId={String(mail.clubId || clubId)} guard={guard} reload={load} onBack={onBack} onOpen={onOpen} />;
 }
 
-function MailList({ clubId, onOpen, onSettings }) {
+function MailList({ clubId, onOpen }) {
   const [list, setList] = useState(null);
   const [settings, setSettings] = useState(null);
   const [creating, setCreating] = useState(false);
@@ -92,12 +109,7 @@ function MailList({ clubId, onOpen, onSettings }) {
 
   return (
     <>
-      {settings && (settings.unavailable || !settings.senderEmail) && (
-        <div className="email-notice">
-          {settings.unavailable || '這個分會還沒有寄件信箱，設定好才能寄出。'} 現在可以先寫信、整理名單。
-          {!settings.senderEmail && <button className="badge-link" onClick={onSettings}>前往寄件設定</button>}
-        </div>
-      )}
+      {settings?.unavailable && <div className="email-notice">{settings.unavailable} 現在可以先寫信、整理名單。</div>}
       <div className="table-card">
         <div className="table-header">
           <div className="table-header-left"><span className="table-title">信件</span>{list && <span className="badge-count">{list.length} 封</span>}</div>
@@ -256,7 +268,7 @@ function SenderCode({ path, settings, onDone }) {
   );
 }
 
-function Settings({ clubId }) {
+function Settings({ clubId, onSender }) {
   const [s, setS] = useState(null);
   const [msg, setMsg] = useState(['', '']);
   const path = `/email-settings?club_id=${clubId}`;
@@ -268,21 +280,23 @@ function Settings({ clubId }) {
     e.preventDefault();
     try {
       await apiJson(path, { method: 'PUT', body: {
-        sender_name: s.senderName, reply_to: s.replyTo, footer: s.footer, ...(s.canSetSender ? { sender_email: s.senderEmail } : {}) } });
+        reply_to: s.replyTo, footer: s.footer, ...(s.canSetSender ? { sender_email: s.senderEmail } : {}) } });
       setMsg(['is-success', '已儲存']);
+      if (s.canSetSender && s.senderEmail.trim()) onSender?.(s.senderEmail.trim());
     } catch (err) { setMsg(['is-error', err.message]); }
   }
 
   const byCode = !s.canSetSender && s.canVerifySender;
   return (<>
-    {byCode && <SenderCode path={path} settings={s} onDone={(senderEmail) => setS((old) => ({ ...old, senderEmail }))} />}
+    {byCode && <SenderCode path={path} settings={s} onDone={(senderEmail) => { setS((old) => ({ ...old, senderEmail })); onSender?.(senderEmail); }} />}
     <form className="table-card email-settings" onSubmit={save}>
       {s.unavailable && <div className="email-notice">{s.unavailable}</div>}
       {!byCode && <div className="modal-field"><label htmlFor="esFrom">寄件信箱</label>
         <input id="esFrom" type="email" {...field('senderEmail')} disabled={!s.canSetSender} placeholder={s.senderDomain ? `club@${s.senderDomain}` : ''} />
         <div className="field-hint">{s.canSetSender ? '要是 Microsoft 365 裡已開放給這個系統寄信的信箱，一個信箱只能給一個分會。' : '由系統管理員設定。'}</div></div>}
       <div className="modal-field"><label htmlFor="esName">寄件人名稱</label>
-        <input id="esName" maxLength={100} {...field('senderName')} placeholder={s.clubName} /></div>
+        <input id="esName" value={s.clubName} readOnly disabled />
+        <div className="field-hint">固定是分會名稱，要改請到「分會管理」。</div></div>
       <div className="modal-field"><label htmlFor="esReply">回信寄到</label>
         <input id="esReply" type="email" {...field('replyTo')} placeholder="不填就回到寄件信箱" /></div>
       <div className="modal-field"><label htmlFor="esFoot">頁尾文字</label>

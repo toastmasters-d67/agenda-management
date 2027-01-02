@@ -410,7 +410,20 @@ def test_starting_from_a_meeting_and_a_post(env):
     assert got["subject"] == "來吧" and any(b.get("text") == "文案" for b in got["blocks"])
     for template in ("blank", "recap", "newsletter"):
         assert env.api(env.officer, "POST", "/emails", {"template": template}).status_code == 201
+    assert env.api(env.far, "POST", "/emails", {}).status_code == 403        # no mailbox of its own yet
+    assert env.api(env.admin, "PUT", f"/email-settings?club_id={env.other_cid}",
+                   {"sender_email": f"far{env.tag}@example.org"}).status_code == 200
     assert env.api(env.far, "POST", "/emails", {"agenda_id": env.aid}).status_code == 400
+
+
+@needs_db
+def test_a_club_without_a_mailbox_cannot_use_email(env):
+    eid = draft(env)
+    assert env.api(env.admin, "PUT", f"/email-settings?club_id={env.cid}", {"sender_email": ""}).status_code == 200
+    assert guests(env, "g1").status_code == 403
+    assert env.api(env.officer, "POST", "/emails", {}).status_code == 403
+    assert env.api(env.officer, "PUT", f"/emails/{eid}", {"subject": "x"}).status_code == 403
+    assert env.tool(env.officer, "create_email", subject="x")["isError"]
 
 
 # ------------------------------------------------------------------ MCP
@@ -501,3 +514,18 @@ def test_mcp_pathways_and_badge(env):
     names = env.tool(env.officer, "list_members")["structuredContent"]["members"]
     assert all("username" in m for m in names)
     assert all("username" not in m for m in env.tool(env.member, "list_members")["structuredContent"]["members"])
+
+
+@needs_db
+def test_a_club_always_sends_under_its_own_name(env):
+    club = lambda **kw: {"name": f"A {env.tag}", "name_zh": f"A分會{env.tag}", **kw}
+    path = f"/email-settings?club_id={env.cid}"
+    assert env.api(env.officer, "PUT", path, {"sender_name": f"B分會{env.tag}", "footer": "x"}).status_code == 200
+    guests(env, "g1")
+    send(env, draft(env, audience={"contacts": True}))
+    env.drain()
+    assert env.fake.sent[0][2]["From"].addresses[0].display_name == f"A分會{env.tag}"
+    rename = lambda **kw: env.api(env.officer, "PUT", f"/clubs/{env.cid}", club(**kw)).status_code
+    for field in ("name", "name_zh", "name_en"):
+        assert rename(**{field: f" b分會{env.tag} "}) == 400 and rename(**{field: f"B {env.tag}"}) == 400
+    assert rename() == 200 and rename(name_zh=f"新A{env.tag}") == 200
